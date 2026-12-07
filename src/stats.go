@@ -17,6 +17,7 @@ type Stats struct {
 	CacheHits         atomic.Uint64 // 缓存命中(修改)
 	CacheHitNoModify  atomic.Uint64 // 缓存命中(放行)
 	l3Status          atomic.Value  // L3 TCX eBPF 状态
+	desyncStatusFn    func() string // TCP Desync 实时状态回调
 }
 
 // NewStats 创建一个新的 Stats 实例
@@ -24,6 +25,10 @@ func NewStats() *Stats {
 	s := &Stats{}
 	s.l3Status.Store("disabled")
 	return s
+}
+
+func (s *Stats) SetDesyncStatusFn(fn func() string) {
+	s.desyncStatusFn = fn
 }
 
 func (s *Stats) SetL3Status(status string) {
@@ -68,6 +73,10 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 			cacheHitModify := s.CacheHits.Load()
 			cacheHitPass := s.CacheHitNoModify.Load()
 			l3Status, _ := s.l3Status.Load().(string)
+			desyncStatus := "disabled"
+			if s.desyncStatusFn != nil {
+				desyncStatus = s.desyncStatusFn()
+			}
 
 			now := time.Now()
 			intervalSeconds := now.Sub(lastCheckTime).Seconds()
@@ -106,7 +115,8 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 					"cache_hit_modify:%d\n"+
 					"cache_hit_pass:%d\n"+
 					"total_cache_ratio:%.2f\n"+
-					"l3_status:%s\n",
+					"l3_status:%s\n"+
+					"desync_status:%s\n",
 				activeConn,
 				httpRequests,
 				rps,
@@ -117,6 +127,7 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 				cacheHitPass,
 				totalCacheRatio,
 				l3Status,
+				desyncStatus,
 			)
 
 			err := os.WriteFile(filePath, []byte(content), 0644)

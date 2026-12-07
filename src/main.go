@@ -73,6 +73,21 @@ func main() {
 			}
 		}()
 	}
+
+	desyncMgr, desyncErr := StartDesyncManager(config)
+	if desyncErr != nil {
+		logrus.Errorf("[Desync] Failed to start TCP Desync (UA rewrite continues): %v", desyncErr)
+		errMsg := desyncErr.Error()
+		stats.SetDesyncStatusFn(func() string { return "error: " + errMsg })
+	} else if desyncMgr != nil {
+		stats.SetDesyncStatusFn(desyncMgr.Status)
+		defer func() {
+			if err := desyncMgr.Close(); err != nil {
+				logrus.Warnf("[Desync] Failed to close cleanly: %v", err)
+			}
+		}()
+	}
+
 	stats.StartWriter("/tmp/UAmask.stats", 5*time.Second)
 
 	uaCache, err := lru.New[string, string](config.CacheSize)

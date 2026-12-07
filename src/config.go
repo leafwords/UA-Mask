@@ -49,6 +49,15 @@ type Config struct {
 	L3TCPWin    bool
 	L3BlockQUIC bool
 	L3Ifaces    string
+
+	// TCP Desync (DPI 对抗)
+	DesyncReorder      bool
+	DesyncReorderBytes int
+	DesyncReorderPkts  int
+	DesyncInject       bool
+	DesyncInjectTTL    int
+	DesyncReorderQueue int
+	DesyncInjectQueue  int
 }
 
 func NewConfig() (*Config, error) {
@@ -85,6 +94,13 @@ func NewConfig() (*Config, error) {
 		l3TCPWin                   bool
 		l3BlockQUIC                bool
 		l3Ifaces                   string
+		desyncReorder              bool
+		desyncReorderBytes         int
+		desyncReorderPkts          int
+		desyncInject               bool
+		desyncInjectTTL            int
+		desyncReorderQueue         int
+		desyncInjectQueue          int
 	)
 
 	flag.StringVar(&userAgent, "u", "FFF", "User-Agent string")
@@ -130,6 +146,15 @@ func NewConfig() (*Config, error) {
 	flag.BoolVar(&l3BlockQUIC, "l3-block-quic", false, "Enable TCX eBPF egress UDP/443 QUIC blocking")
 	flag.StringVar(&l3Ifaces, "l3-ifaces", "wan", "Comma-separated egress interfaces for TCX eBPF (empty = auto-detect default route)")
 
+	// TCP Desync
+	flag.BoolVar(&desyncReorder, "desync-reorder", false, "Enable TCP fragmentation out-of-order desync (NFQUEUE)")
+	flag.IntVar(&desyncReorderBytes, "desync-reorder-bytes", 1500, "Max conntrack bytes threshold for TCP reorder")
+	flag.IntVar(&desyncReorderPkts, "desync-reorder-packets", 8, "Max conntrack packets threshold for TCP reorder")
+	flag.BoolVar(&desyncInject, "desync-inject", false, "Enable TCP SYN-ACK confusion injection desync (NFQUEUE)")
+	flag.IntVar(&desyncInjectTTL, "desync-inject-ttl", 3, "TTL/HopLimit for injected confusion packet (1-32)")
+	flag.IntVar(&desyncReorderQueue, "desync-reorder-queue", DesyncReorderQueue, "NFQUEUE number for TCP reorder")
+	flag.IntVar(&desyncInjectQueue, "desync-inject-queue", DesyncInjectQueue, "NFQUEUE number for TCP inject")
+
 	flag.Parse()
 
 	if idleTimeout < 0 {
@@ -137,6 +162,12 @@ func NewConfig() (*Config, error) {
 	}
 	if l3TTLValue < 1 || l3TTLValue > 255 {
 		return nil, fmt.Errorf("invalid l3-ttl-value: %d (must be 1..255)", l3TTLValue)
+	}
+	if desyncInjectTTL < 1 || desyncInjectTTL > 64 {
+		return nil, fmt.Errorf("invalid desync-inject-ttl: %d (must be 1..64)", desyncInjectTTL)
+	}
+	if desyncReorderQueue < 1 || desyncReorderQueue > 65535 || desyncInjectQueue < 1 || desyncInjectQueue > 65535 {
+		return nil, fmt.Errorf("invalid desync queue number")
 	}
 
 	cfg := &Config{
@@ -171,6 +202,13 @@ func NewConfig() (*Config, error) {
 		L3TCPWin:                   l3TCPWin,
 		L3BlockQUIC:                l3BlockQUIC,
 		L3Ifaces:                   l3Ifaces,
+		DesyncReorder:              desyncReorder,
+		DesyncReorderBytes:         desyncReorderBytes,
+		DesyncReorderPkts:          desyncReorderPkts,
+		DesyncInject:               desyncInject,
+		DesyncInjectTTL:            desyncInjectTTL,
+		DesyncReorderQueue:         desyncReorderQueue,
+		DesyncInjectQueue:          desyncInjectQueue,
 	}
 
 	if whitelistArg != "" {
@@ -243,6 +281,9 @@ func (c *Config) LogConfig(version string) {
 	logrus.Infof("Enable IPv6 Anti-Detection: %v", c.EnableIPv6)
 	logrus.Infof("L3 TCX eBPF: ifaces=%q ipv6=%v ttl=%v(%d) ipid=%v tcpts=%v tcpwin=%v block_quic=%v",
 		c.L3Ifaces, c.EnableIPv6, c.L3TTL, c.L3TTLValue, c.L3IPID, c.L3TCPTS, c.L3TCPWin, c.L3BlockQUIC)
+	logrus.Infof("TCP Desync: reorder=%v(bytes<%d,pkts<%d,q=%d) inject=%v(ttl=%d,q=%d)",
+		c.DesyncReorder, c.DesyncReorderBytes, c.DesyncReorderPkts, c.DesyncReorderQueue,
+		c.DesyncInject, c.DesyncInjectTTL, c.DesyncInjectQueue)
 
 	if c.ForceReplace {
 		logrus.Info("Mode: Force Replace (All)")

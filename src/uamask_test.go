@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"strings"
@@ -312,5 +314,157 @@ func TestShouldSkipL3Iface(t *testing.T) {
 		if shouldSkipL3Iface(name) {
 			t.Fatalf("expected interface %q to be eligible", name)
 		}
+	}
+}
+
+func makeTestTCPPacket(isIPv6 bool, srcIP, dstIP net.IP, srcPort, dstPort uint16, seq, ack uint32, ttl, flags uint8, payload []byte) []byte {
+	ipLen := 20
+	if isIPv6 {
+		ipLen = 40
+	}
+	raw := make([]byte, ipLen+20+len(payload))
+	if isIPv6 {
+		raw[0] = 0x60
+		binary.BigEndian.PutUint16(raw[4:6], uint16(20+len(payload)))
+		raw[6] = 6
+		raw[7] = ttl
+		copy(raw[8:24], srcIP.To16())
+		copy(raw[24:40], dstIP.To16())
+	} else {
+		raw[0] = 0x45
+		binary.BigEndian.PutUint16(raw[2:4], uint16(len(raw)))
+		raw[8] = ttl
+		raw[9] = 6
+		copy(raw[12:16], srcIP.To4())
+		copy(raw[16:20], dstIP.To4())
+		binary.BigEndian.PutUint16(raw[10:12], ipv4HeaderChecksum(raw[:20]))
+	}
+	tcp := raw[ipLen:]
+	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
+	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+	binary.BigEndian.PutUint32(tcp[4:8], seq)
+	binary.BigEndian.PutUint32(tcp[8:12], ack)
+	tcp[12] = 5 << 4
+	tcp[13] = flags
+	binary.BigEndian.PutUint16(tcp[14:16], 65535)
+	copy(tcp[20:], payload)
+	binary.BigEndian.PutUint16(tcp[16:18], tcpChecksum(isIPv6, raw[:ipLen], tcp))
+	return raw
+}
+
+func TestCheckInjectTTL(t *testing.T) {
+	if CheckInjectTTL(54, 3) != true { // dis = 10 > 3
+		t.Fatal("expected CheckInjectTTL(54, 3) == true")
+	}
+	if CheckInjectTTL(62, 3) != false { // dis = 2 < 3
+		t.Fatal("expected CheckInjectTTL(62, 3) == false")
+	}
+	if CheckInjectTTL(61, 3) != false { // dis = 3 == 3 (not strictly smaller)
+		t.Fatal("expected CheckInjectTTL(61, 3) == false")
+	}
+	if CheckInjectTTL(115, 5) != true { // dis = 13 > 5
+		t.Fatal("expected CheckInjectTTL(115, 5) == true")
+	}
+}
+
+func TestBuildReorderPacketIPv4AndIPv6(t *testing.T) {
+	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	raw4 := makeTestTCPPacket(false, net.IPv4(10, 0, 0, 2), net.IPv4(93, 184, 216, 34), 40000, 80, 1000, 2000, 64, desyncTCPFlagPSH|desyncTCPFlagACK, payload)
+	alt4, changed4, err := BuildReorderPacket(raw4)
+	if err != nil || !changed4 {
+		t.Fatalf("IPv4 BuildReorderPacket failed: changed=%v err=%v", changed4, err)
+	}
+	split := len(payload) / 2
+	if int(binary.BigEndian.Uint16(alt4[2:4])) != 40+len(payload[split:]) {
+		t.Fatalf("unexpected IPv4 length: %d", binary.BigEndian.Uint16(alt4[2:4]))
+	}
+	if binary.BigEndian.Uint32(alt4[24:28]) != 1000+uint32(split) {
+		t.Fatalf("unexpected IPv4 TCP seq: %d", binary.BigEndian.Uint32(alt4[24:28]))
+	}
+	if !bytes.Equal(alt4[40:], payload[split:]) {
+		t.Fatalf("unexpected IPv4 second fragment: %q", string(alt4[40:]))
+	}
+	// Verify valid IPv4 & TCP checksums after BuildReorderPacket
+	ipHdrCopy := append([]byte(nil), alt4[:20]...)
+	if got := binary.BigEndian.Uint16(alt4[10:12]); got != ipv4HeaderChecksum(ipHdrCopy) {
+		t.Fatalf("bad IPv4 checksum %x", got)
+	}
+	tcpCopy := append([]byte(nil), alt4[20:]...)
+	if got := binary.BigEndian.Uint16(alt4[36:38]); got != tcpChecksum(false, alt4[:20], tcpCopy) {
+		t.Fatalf("bad IPv4 TCP checksum %x", got)
+	}
+
+	// IPv6
+	raw6 := makeTestTCPPacket(true, net.ParseIP("2409:8a55::1"), net.ParseIP("2400:da00::6666"), 40001, 443, 5000, 6000, 64, desyncTCPFlagPSH|desyncTCPFlagACK, payload)
+	alt6, changed6, err := BuildReorderPacket(raw6)
+	if err != nil || !changed6 {
+		t.Fatalf("IPv6 BuildReorderPacket failed: changed=%v err=%v", changed6, err)
+	}
+	if int(binary.BigEndian.Uint16(alt6[4:6])) != 20+len(payload[split:]) {
+		t.Fatalf("unexpected IPv6 payload len: %d", binary.BigEndian.Uint16(alt6[4:6]))
+	}
+	if binary.BigEndian.Uint32(alt6[44:48]) != 5000+uint32(split) {
+		t.Fatalf("unexpected IPv6 TCP seq: %d", binary.BigEndian.Uint32(alt6[44:48]))
+	}
+	tcp6Copy := append([]byte(nil), alt6[40:]...)
+	if got := binary.BigEndian.Uint16(alt6[56:58]); got != tcpChecksum(true, alt6[:40], tcp6Copy) {
+		t.Fatalf("bad IPv6 TCP checksum %x", got)
+	}
+
+	// 1-byte payload & FIN must pass untouched
+	tiny := makeTestTCPPacket(false, net.IPv4(10, 0, 0, 2), net.IPv4(93, 184, 216, 34), 40000, 80, 1, 1, 64, desyncTCPFlagACK, []byte("x"))
+	if _, ch, err := BuildReorderPacket(tiny); err != nil || ch {
+		t.Fatal("1-byte payload should not be modified")
+	}
+	fin := makeTestTCPPacket(false, net.IPv4(10, 0, 0, 2), net.IPv4(93, 184, 216, 34), 40000, 80, 1, 1, 64, desyncTCPFlagFIN|desyncTCPFlagACK, payload)
+	if _, ch, err := BuildReorderPacket(fin); err != nil || ch {
+		t.Fatal("FIN packet should not be modified")
+	}
+}
+
+func TestBuildInjectPacketIPv4AndIPv6(t *testing.T) {
+	randPay := bytes.Repeat([]byte("Z"), 64)
+
+	// IPv4 SYN+ACK from server TTL=54 (dis=10 > injectTTL=3)
+	synAck4 := makeTestTCPPacket(false, net.IPv4(93, 184, 216, 34), net.IPv4(10, 129, 178, 160), 80, 41234, 9000, 5001, 54, desyncTCPFlagSYN|desyncTCPFlagACK, nil)
+	pkt4, dst4, isV6, ok := BuildInjectPacket(synAck4, 3, randPay)
+	if !ok || isV6 || !net.IP(dst4).Equal(net.IPv4(93, 184, 216, 34)) {
+		t.Fatalf("unexpected IPv4 BuildInjectPacket result: ok=%v isV6=%v dst=%v", ok, isV6, dst4)
+	}
+	if pkt4[8] != 3 {
+		t.Fatalf("expected injected TTL 3, got %d", pkt4[8])
+	}
+	if binary.BigEndian.Uint16(pkt4[20:22]) != 41234 || binary.BigEndian.Uint16(pkt4[22:24]) != 80 {
+		t.Fatal("ports were not swapped cleanly")
+	}
+	if binary.BigEndian.Uint32(pkt4[24:28]) != 5001 || binary.BigEndian.Uint32(pkt4[28:32]) != 9001 {
+		t.Fatalf("unexpected seq/ack: %d / %d", binary.BigEndian.Uint32(pkt4[24:28]), binary.BigEndian.Uint32(pkt4[28:32]))
+	}
+	if pkt4[33] != (desyncTCPFlagPSH | desyncTCPFlagACK) {
+		t.Fatalf("expected PSH|ACK, got %x", pkt4[33])
+	}
+	tcpCopy := append([]byte(nil), pkt4[20:]...)
+	if got := binary.BigEndian.Uint16(pkt4[36:38]); got != tcpChecksum(false, pkt4[:20], tcpCopy) {
+		t.Fatalf("bad injected IPv4 TCP checksum %x", got)
+	}
+
+	// IPv6 SYN+ACK from server HopLimit=52 (dis=12 > injectTTL=3)
+	synAck6 := makeTestTCPPacket(true, net.ParseIP("2400:da00::6666"), net.ParseIP("2409:8a55::10"), 443, 51234, 7000, 8001, 52, desyncTCPFlagSYN|desyncTCPFlagACK, nil)
+	pkt6, dst6, isV6, ok := BuildInjectPacket(synAck6, 3, randPay)
+	if !ok || !isV6 || !net.IP(dst6).Equal(net.ParseIP("2400:da00::6666")) {
+		t.Fatalf("unexpected IPv6 BuildInjectPacket result: ok=%v isV6=%v dst=%v", ok, isV6, net.IP(dst6))
+	}
+	if pkt6[7] != 3 {
+		t.Fatalf("expected HopLimit 3, got %d", pkt6[7])
+	}
+	tcp6Copy := append([]byte(nil), pkt6[40:]...)
+	if got := binary.BigEndian.Uint16(pkt6[56:58]); got != tcpChecksum(true, pkt6[:40], tcp6Copy) {
+		t.Fatalf("bad injected IPv6 TCP checksum %x", got)
+	}
+
+	// TTL distance too close -> skipped
+	tooClose := makeTestTCPPacket(false, net.IPv4(10, 129, 1, 1), net.IPv4(10, 129, 178, 160), 80, 41234, 1, 2, 62, desyncTCPFlagSYN|desyncTCPFlagACK, nil)
+	if _, _, _, ok := BuildInjectPacket(tooClose, 3, randPay); ok {
+		t.Fatal("expected nearby server (TTL=62, dis=2) to be skipped")
 	}
 }

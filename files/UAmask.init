@@ -76,6 +76,9 @@ unset_firewall_nft() {
     unset_firewall_rules_nft
     nft delete chain inet fw4 UAmask_prerouting_before 2>/dev/null || true
     nft delete chain inet fw4 UAmask_output_after 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_reorder 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_inject 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_raw_output 2>/dev/null || true
     nft delete set inet fw4 ${IPSET_NAME} 2>/dev/null || true
     nft delete set inet fw4 ${IPSET_NAME6} 2>/dev/null || true
     fw4 reload >/dev/null 2>&1
@@ -88,6 +91,8 @@ set_firewall_nft() {
     config_load "$NAME"
     local port iface_list bypass_gid bypass_ports_list bypass_ips_list bypass_ips6_list
     local proxy_host enable_firewall_set enable_ipv6
+    local desync_reorder desync_reorder_bytes desync_reorder_packets
+    local desync_inject desync_inject_ttl desync_ports
 
     config_get port "main" "port" "12032"
     config_get iface_list "main" "iface" "br-lan"
@@ -98,6 +103,17 @@ set_firewall_nft() {
     config_get_bool proxy_host "main" "proxy_host" "0"
     config_get_bool enable_firewall_set "main" "enable_firewall_set" "0"
     config_get_bool enable_ipv6 "main" "enable_ipv6" "0"
+    config_get_bool desync_reorder "main" "desync_reorder" "0"
+    config_get desync_reorder_bytes "main" "desync_reorder_bytes" "1500"
+    config_get desync_reorder_packets "main" "desync_reorder_packets" "8"
+    config_get_bool desync_inject "main" "desync_inject" "0"
+    config_get desync_inject_ttl "main" "desync_inject_ttl" "3"
+    config_get desync_ports "main" "desync_ports" ""
+
+    [ "$desync_reorder_bytes" -gt 64 ] 2>/dev/null || desync_reorder_bytes=1500
+    [ "$desync_reorder_packets" -ge 1 ] 2>/dev/null || desync_reorder_packets=8
+    [ "$desync_inject_ttl" -ge 1 ] 2>/dev/null || desync_inject_ttl=3
+    [ "$desync_inject_ttl" -le 32 ] 2>/dev/null || desync_inject_ttl=3
 
     [ -z "$bypass_ips_list" ] && bypass_ips_list="$DEFAULT_BYPASS_IPS"
     [ -z "$bypass_ips6_list" ] && bypass_ips6_list="$DEFAULT_BYPASS_IPS6"
@@ -191,6 +207,8 @@ cat >> "${NFT_PATH}" << EOF
 chain UAmask_output_after {
     type nat hook output priority -100;
 
+    meta mark 0xc91 return
+
     $( [ "$enable_firewall_set" = "1" ] && echo "ip protocol tcp tcp dport != { 80, 8080, 8081 } ip daddr . tcp dport @$IPSET_NAME return" )
 
     oifname != "tailscale*" ip protocol tcp \\
@@ -222,6 +240,63 @@ EOF
         logger -t "$NAME" "proxy_host is disabled. Skipping UAmask_output_after chain."
     fi
 
+    if [ "$desync_reorder" = "1" ] || [ "$desync_inject" = "1" ]; then
+        local desync_skip_ports="22, 51080, 51090"
+        if [ -n "$port" ] && [ "$port" != "22" ] && [ "$port" != "51080" ] && [ "$port" != "51090" ]; then
+            desync_skip_ports="22, $port, 51080, 51090"
+        fi
+        local desync_port_set=""
+        if [ -n "$desync_ports" ]; then
+            desync_port_set="$(echo "$desync_ports" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++) if($i~/^[0-9]+$/ && !seen[$i]++){out=out (out?", ":"") $i}} END{print out}')"
+        fi
+        local desync_lan4="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4"
+        local desync_lan6="::/128, ::1/128, ::ffff:0:0/96, 64:ff9b::/96, fc00::/7, fe80::/10, ff00::/8"
+
+        if [ "$desync_reorder" = "1" ]; then
+cat >> "${NFT_PATH}" << EOF
+
+chain UAmask_desync_reorder {
+    type filter hook postrouting priority mangle - 30; policy accept;
+
+    oifname "tailscale*" return
+    meta l4proto != tcp return
+    meta mark 0xc91 return
+    tcp dport { $desync_skip_ports } return
+    $( [ -n "$desync_port_set" ] && echo "tcp dport != { $desync_port_set } return" )
+    ip daddr { $desync_lan4 } return
+    $( [ "$enable_ipv6" = "1" ] && echo "ip6 daddr { $desync_lan6 } return" )
+    meta nfproto ipv4 meta l4proto tcp ct state established ct direction original ip length > 41 ct bytes < $desync_reorder_bytes ct packets < $desync_reorder_packets counter queue num 10901 bypass
+    $( [ "$enable_ipv6" = "1" ] && echo "meta nfproto ipv6 meta l4proto tcp ct state established ct direction original ip6 length > 21 ct bytes < $desync_reorder_bytes ct packets < $desync_reorder_packets counter queue num 10901 bypass" )
+}
+EOF
+        fi
+
+        if [ "$desync_inject" = "1" ]; then
+cat >> "${NFT_PATH}" << EOF
+
+chain UAmask_desync_raw_output {
+    type filter hook output priority raw; policy accept;
+
+    meta mark 0xc91 notrack
+}
+
+chain UAmask_desync_inject {
+    type filter hook prerouting priority mangle - 30; policy accept;
+
+    iifname "tailscale*" return
+    meta l4proto != tcp return
+    tcp sport { $desync_skip_ports } return
+    $( [ -n "$desync_port_set" ] && echo "tcp sport != { $desync_port_set } return" )
+    ip saddr { $desync_lan4 } return
+    $( [ "$enable_ipv6" = "1" ] && echo "ip6 saddr { $desync_lan6 } return" )
+    meta nfproto ipv4 meta l4proto tcp ct direction reply tcp flags syn,ack / syn,ack counter queue num 10902 bypass
+    $( [ "$enable_ipv6" = "1" ] && echo "meta nfproto ipv6 meta l4proto tcp ct direction reply tcp flags syn,ack / syn,ack counter queue num 10902 bypass" )
+}
+EOF
+        fi
+        logger -t "$NAME" "TCP Desync nftables rules added (reorder=$desync_reorder, inject=$desync_inject, ipv6=$enable_ipv6)."
+    fi
+
     logger -t "$NAME" "Generated nftables rules at ${NFT_PATH} (IPv6=$enable_ipv6)"
     uci set firewall.${FW_CONFIG_NAME}="include"
     uci set firewall.${FW_CONFIG_NAME}.type="nftables"
@@ -230,6 +305,9 @@ EOF
     uci commit firewall
     nft delete chain inet fw4 UAmask_prerouting_before 2>/dev/null || true
     nft delete chain inet fw4 UAmask_output_after 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_reorder 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_inject 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_raw_output 2>/dev/null || true
     fw4 reload >/dev/null 2>&1
     logger -t "$NAME" "Firewall rules applied (nft)."
 }
@@ -535,6 +613,29 @@ start_service() {
     [ "$l3_tcpts" = "1" ] && procd_append_param command -l3-tcpts
     [ "$l3_tcpwin" = "1" ] && procd_append_param command -l3-tcpwin
     [ "$l3_block_quic" = "1" ] && procd_append_param command -l3-block-quic
+
+    # TCP Desync (DPI 对抗) 参数
+    local desync_reorder desync_reorder_bytes desync_reorder_packets desync_inject desync_inject_ttl
+    config_get_bool desync_reorder "main" "desync_reorder" "0"
+    config_get desync_reorder_bytes "main" "desync_reorder_bytes" "1500"
+    config_get desync_reorder_packets "main" "desync_reorder_packets" "8"
+    config_get_bool desync_inject "main" "desync_inject" "0"
+    config_get desync_inject_ttl "main" "desync_inject_ttl" "3"
+
+    [ "$desync_reorder_bytes" -gt 64 ] 2>/dev/null || desync_reorder_bytes=1500
+    [ "$desync_reorder_packets" -ge 1 ] 2>/dev/null || desync_reorder_packets=8
+    [ "$desync_inject_ttl" -ge 1 ] 2>/dev/null || desync_inject_ttl=3
+    [ "$desync_inject_ttl" -le 32 ] 2>/dev/null || desync_inject_ttl=3
+
+    if [ "$desync_reorder" = "1" ]; then
+        procd_append_param command -desync-reorder
+        procd_append_param command -desync-reorder-bytes "$desync_reorder_bytes"
+        procd_append_param command -desync-reorder-packets "$desync_reorder_packets"
+    fi
+    if [ "$desync_inject" = "1" ]; then
+        procd_append_param command -desync-inject
+        procd_append_param command -desync-inject-ttl "$desync_inject_ttl"
+    fi
 
     # 运行模式
     local operating_profile

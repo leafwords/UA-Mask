@@ -34,7 +34,7 @@ UAmask = Map("UAmask",
         display: none !important;
     }
     </style>
-        <a href="https://github.com/Zesuy/UA-Mask" target="_blank">版本：0.4.4-r3 (TCX-L3 + IPv6)</a>
+        <a href="https://github.com/Zesuy/UA-Mask" target="_blank">版本：0.4.4-r4 (TCX-L3 + Desync + IPv6)</a>
         <br>
         用于修改 User-Agent 的透明代理（REDIRECT + TCX eBPF L3 防检测）。
         <br>
@@ -78,17 +78,19 @@ stats_display.cfgvalue = function(self, section)
     local cache_pass  = stats["cache_hit_pass"] or "0"
     local cache_ratio = stats["total_cache_ratio"] or "0.00"
     local l3_status   = stats["l3_status"] or "disabled"
+    local desync_st   = stats["desync_status"] or "disabled"
     local v6_enabled  = uci:get("UAmask", "main", "enable_ipv6") == "1" and "已启用 (NAT66/PD)" or "已关闭 (默认)"
 
     return string.format(
         "<b>当前连接:</b> %s | <b>请求总数:</b> %s | <b>处理速率:</b> %s RPS<br>" ..
         "<b>成功修改:</b> %s | <b>直接放行:</b> %s | <b>规则处理:</b> %s<br>" ..
         "<b>缓存(修改):</b> %s | <b>缓存(放行):</b> %s | <b>总缓存率:</b> %s%%<br>" ..
-        "<b>IPv6 防检测:</b> %s | <b>L3 防检测 (eBPF):</b> %s",
+        "<b>IPv6 防检测:</b> %s | <b>L3 防检测 (eBPF):</b> %s<br>" ..
+        "<b>TCP Desync (DPI):</b> %s",
         connections, total_reqs, rps,
         modified, passthrough, rule_proc,
         cache_mod, cache_pass, cache_ratio,
-        v6_enabled, l3_status
+        v6_enabled, l3_status, desync_st
     )
 end
 
@@ -257,6 +259,36 @@ l3_rewrite_tcpwin.default = 0
 l3_rewrite_block_quic = main:taboption("l3rewrite", Flag, "l3_rewrite_block_quic", "阻断 QUIC (出站 UDP/443)",
     "丢弃出站 UDP 443 数据包（支持 IPv4/IPv6）以强制回退 TCP HTTPS。仅拦截目的端口 443，不影响 Tailscale (UDP 41641) 或 DHCPv6。")
 l3_rewrite_block_quic.default = 0
+
+desync_reorder = main:taboption("l3rewrite", Flag, "desync_reorder", "TCP 分片乱序发射",
+    "TCP 分片乱序发射，用于对抗 DPI 检测（命中端口的新建连接首包因依赖重传可能增加约 1 RTT~200ms 延迟；已自动放行内网与 Tailscale）。")
+desync_reorder.default = 0
+
+desync_reorder_bytes = main:taboption("l3rewrite", Value, "desync_reorder_bytes", "分片乱序字节阈值")
+desync_reorder_bytes:depends("desync_reorder", "1")
+desync_reorder_bytes.datatype = "min(64)"
+desync_reorder_bytes.default = "1500"
+desync_reorder_bytes.description = "仅对单条连接累计出站字节数小于此值的前导数据包生效（默认 1500，稳态下载零影响）。"
+
+desync_reorder_packets = main:taboption("l3rewrite", Value, "desync_reorder_packets", "分片乱序包数阈值")
+desync_reorder_packets:depends("desync_reorder", "1")
+desync_reorder_packets.datatype = "min(1)"
+desync_reorder_packets.default = "8"
+desync_reorder_packets.description = "仅对单条连接前 N 个出站包生效（默认 8）。"
+
+desync_inject = main:taboption("l3rewrite", Flag, "desync_inject", "TCP 混淆注入",
+    "启用 TCP 混淆注入，用于对抗 DPI 检测（本插件内置固定 TTL 已按 mark 0xc91 自动放行注入包可共存；注意若叠加其他第三方 nftables 固定 TTL 规则则会冲突）。")
+desync_inject.default = 0
+
+desync_inject_ttl = main:taboption("l3rewrite", Value, "desync_inject_ttl", "混淆注入 TTL / HopLimit")
+desync_inject_ttl:depends("desync_inject", "1")
+desync_inject_ttl.datatype = "range(1,32)"
+desync_inject_ttl.default = "3"
+desync_inject_ttl.description = "虚假干扰包的 TTL / HopLimit（默认 3，使干扰包仅污染校园网前几跳旁路 DPI 后即过期丢弃，不抵达对端服务器）。"
+
+desync_ports = main:taboption("l3rewrite", Value, "desync_ports", "Desync 生效端口（可选）")
+desync_ports.placeholder = "80,443"
+desync_ports.description = "用逗号分隔，例如 80,443 仅对 HTTP/HTTPS 生效；留空则对除内网、Tailscale 及 22/12032/51080/51090 之外的所有 TCP 端口生效。"
 
 -- === Tab 4: 高级设置（防火墙高级设置）===
 firewall_advanced_settings = main:taboption("advanced", Flag, "firewall_advanced_settings", "决策器设置")

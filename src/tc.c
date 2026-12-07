@@ -17,6 +17,7 @@
 #define MAX_TCP_OPT_LEN 40
 #define IP_TTL_DEFAULT 64
 #define IP_TTL_MIN 10
+#define DESYNC_INJECT_MARK 0xc91
 #define MAX_L2_OFFSET 64
 #define MAX_L3_OFFSET 128
 
@@ -366,6 +367,9 @@ int set_tcp_syn_window(struct __sk_buff* skb)
 SEC("tc/egress")
 int set_ip_id_zero(struct __sk_buff* skb)
 {
+    if (skb->mark == DESYNC_INJECT_MARK)
+        return TCX_NEXT;
+
     __u32 off = 0;
     __u16 proto = 0;
 
@@ -396,6 +400,9 @@ int set_ip_id_zero(struct __sk_buff* skb)
 SEC("tc/egress")
 int set_ip_ttl(struct __sk_buff* skb)
 {
+    if (skb->mark == DESYNC_INJECT_MARK)
+        return TCX_NEXT;
+
     __u32 off = 0;
     __u16 proto = 0;
 
