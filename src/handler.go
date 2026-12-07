@@ -14,7 +14,16 @@ import (
 )
 
 var (
-	HTTP_METHOD = []string{"GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "CONNECT", "PATCH"}
+	HTTP_METHOD = []string{
+		"GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "CONNECT", "PATCH",
+		"PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK",
+		"REPORT", "SEARCH", "PURGE", "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "M-SEARCH",
+	}
+)
+
+const (
+	maxLeadingCRLF   = 4
+	maxHTTPMethodLen = 11 // len("UNSUBSCRIBE")
 )
 
 type HTTPHandler struct {
@@ -23,9 +32,7 @@ type HTTPHandler struct {
 	cache     *lru.Cache[string, string]
 	fwManager *FirewallSetManager
 
-	// bufio.Reader 池
 	bufioReaderPool sync.Pool
-	// bufio.Writer 池
 	bufioWriterPool sync.Pool
 }
 
@@ -37,13 +44,12 @@ func NewHTTPHandler(config *Config, stats *Stats, cache *lru.Cache[string, strin
 		fwManager: fwManager,
 	}
 
-	// 初始化 Reader 池
 	h.bufioReaderPool = sync.Pool{
 		New: func() any {
 			return bufio.NewReaderSize(nil, config.BufferSize)
 		},
 	}
-	// 初始化 Writer 池
+
 	h.bufioWriterPool = sync.Pool{
 		New: func() any {
 			return bufio.NewWriterSize(nil, config.BufferSize)
@@ -53,39 +59,97 @@ func NewHTTPHandler(config *Config, stats *Stats, cache *lru.Cache[string, strin
 	return h
 }
 
-// peek HTTP
-func (h *HTTPHandler) isHTTP(reader *bufio.Reader) (bool, error) {
-	buf, err := reader.Peek(7)
-	if err != nil {
-		if strings.Contains(err.Error(), "EOF") {
-		} else {
-			logrus.Debugf("[Handler] Peek error: %s", err.Error())
-		}
-		return false, err
-	}
-	hint := string(buf)
-	is_http := false
-	for _, v := range HTTP_METHOD {
-		if strings.HasPrefix(hint, v) {
-			is_http = true
-			break
+func matchHTTPMethodToken(token string) (matched bool, canContinue bool) {
+	for _, m := range HTTP_METHOD {
+		if len(token) <= len(m) {
+			if strings.HasPrefix(m, token) {
+				canContinue = true
+			}
+		} else if len(token) == len(m)+1 && strings.HasPrefix(token, m) && token[len(m)] == ' ' {
+			return true, false
 		}
 	}
-	return is_http, nil
+	return false, canContinue
 }
 
-// 构造新 User-Agent 字符串
+// sniffHTTP incrementally peeks bytes without blocking on short non-HTTP payloads,
+// tolerates up to 4 leading CR/LF bytes (RFC 9112 §2.2), supports WebDAV/SSDP methods,
+// and requires an explicit ASCII space after the HTTP method token.
+func (h *HTTPHandler) sniffHTTP(reader *bufio.Reader) (bool, error) {
+	lead := 0
+	for {
+		buf, err := reader.Peek(lead + 1)
+		if err != nil {
+			if len(buf) <= lead {
+				if err != io.EOF && !strings.Contains(err.Error(), "use of closed network connection") {
+					logrus.Debugf("[Handler] Peek error: %s", err.Error())
+				}
+				return false, err
+			}
+		}
+		b := buf[lead]
+		if b == '\r' || b == '\n' {
+			lead++
+			if lead > maxLeadingCRLF {
+				return false, nil
+			}
+			continue
+		}
+		if b < 'A' || b > 'Z' {
+			return false, nil
+		}
+		break
+	}
+
+	for n := 1; n <= maxHTTPMethodLen+1; n++ {
+		buf, err := reader.Peek(lead + n)
+		if err != nil && len(buf) < lead+n {
+			if err != io.EOF && !strings.Contains(err.Error(), "use of closed network connection") {
+				logrus.Debugf("[Handler] Peek error: %s", err.Error())
+			}
+			return false, err
+		}
+		token := string(buf[lead : lead+n])
+		matched, canContinue := matchHTTPMethodToken(token)
+		if matched {
+			if lead > 0 {
+				if _, derr := reader.Discard(lead); derr != nil {
+					return false, derr
+				}
+			}
+			return true, nil
+		}
+		if !canContinue {
+			return false, nil
+		}
+	}
+	return false, nil
+}
+
+// isHTTP kept as wrapper for compatibility
+func (h *HTTPHandler) isHTTP(reader *bufio.Reader) (bool, error) {
+	return h.sniffHTTP(reader)
+}
+
 func (h *HTTPHandler) buildNewUA(originUA string, replacementUA string, uaRegexp *regexp.Regexp, enablePartialReplace bool) string {
 	if enablePartialReplace && uaRegexp != nil {
-		// 启用部分替换：使用正则替换
-		newUaHearder := uaRegexp.ReplaceAllString(originUA, replacementUA)
-		return newUaHearder
+		return uaRegexp.ReplaceAllString(originUA, replacementUA)
 	}
-	// 默认完整替换
 	return replacementUA
 }
 
-// ModifyAndForward 是核心处理函数，负责修改 User-Agent 并转发数据
+func isTunnelUpgradeRequest(req *http.Request) bool {
+	if req.Method == http.MethodConnect {
+		return true
+	}
+	if req.Header.Get("Upgrade") != "" {
+		return true
+	}
+	connHdr := strings.ToLower(req.Header.Get("Connection"))
+	return strings.Contains(connHdr, "upgrade")
+}
+
+// ModifyAndForward modifies User-Agent on HTTP requests and transparently forwards non-HTTP or upgraded streams.
 func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort string, destIP string, destPort int) {
 	srcReader := h.bufioReaderPool.Get().(*bufio.Reader)
 	srcReader.Reset(src)
@@ -102,9 +166,10 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 
 	logrus.Debugf("[Handler] [%s] connection established", destAddrPort)
 
+	sawHTTPOnConn := false
+
 	for {
-		is_http, err := h.isHTTP(srcReader)
-		//检测失败
+		is_http, err := h.sniffHTTP(srcReader)
 		if err != nil {
 			if err == io.EOF || strings.Contains(err.Error(), "use of closed network connection") {
 				logrus.Debugf("[Handler] [%s] Connection closed (EOF or closed in loop)", destAddrPort)
@@ -112,11 +177,9 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 				logrus.Debugf("[Handler] [%s] isHTTP check in loop error: %v", destAddrPort, err)
 			}
 
-			// 退出前尝试刷新剩余数据
 			if err_flush := dstWriter.Flush(); err_flush != nil {
 				logrus.Debugf("[Handler] [%s] Flush error before fallback (isHTTP err): %v", destAddrPort, err_flush)
 			}
-			// 回退到io.copy
 			if _, err := io.Copy(dst, srcReader); err != nil && err != io.EOF {
 				logrus.Debugf("[Handler] [%s] Fallback copy error: %v", destAddrPort, err)
 			}
@@ -124,12 +187,11 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 		}
 
 		if !is_http {
-			logrus.Debugf("[Handler] [%s] non-HTTP traffic detected", destAddrPort)
-			// 刷新已缓冲的数据
+			logrus.Debugf("[Handler] [%s] non-HTTP traffic detected (sawHTTP=%v)", destAddrPort, sawHTTPOnConn)
 			if err_flush := dstWriter.Flush(); err_flush != nil {
-				logrus.Debugf("[Handler] [%s] Flush error before fallback (isHTTP err): %v", destAddrPort, err_flush)
+				logrus.Debugf("[Handler] [%s] Flush error before fallback (non-HTTP): %v", destAddrPort, err_flush)
 			}
-			if h.config.EnableFirewallUABypass {
+			if h.config.EnableFirewallUABypass && !sawHTTPOnConn {
 				h.fwManager.ReportNonHttpEvent(destIP, destPort)
 			}
 			if _, err := io.Copy(dst, srcReader); err != nil && err != io.EOF {
@@ -138,7 +200,6 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 			return
 		}
 
-		// 3. 使用 Go 标准库解析 HTTP 头部
 		request, err := http.ReadRequest(srcReader)
 		if err != nil {
 			if err == io.EOF || strings.Contains(err.Error(), "use of closed network connection") {
@@ -148,23 +209,21 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 			} else {
 				logrus.Debugf("[Handler] [%s] HTTP read request error: %v", destAddrPort, err)
 			}
-			return // 结束此连接的处理
+			return
 		}
+
+		sawHTTPOnConn = true
 		if h.config.EnableFirewallUABypass {
 			h.fwManager.ReportHttpEvent(destIP, destPort)
 		}
 
 		h.stats.IncHttpRequests()
 
-		// 4. 获取 User-Agent
 		uaStr := request.Header.Get("User-Agent")
-		uaFound := uaStr != ""
-
-		if !uaFound {
+		if uaStr == "" {
 			logrus.Debugf("[Handler] [%s] No User-Agent header, skip modification.", destAddrPort)
 		} else {
 			if finalUA, ok := h.cache.Get(uaStr); ok {
-				// UA 缓存
 				request.Header.Set("User-Agent", finalUA)
 				if finalUA != uaStr {
 					h.stats.IncCacheHits()
@@ -175,11 +234,9 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 					logrus.Debugf("[Handler] [%s] UA not modified (cached): %s", destAddrPort, uaStr)
 				}
 			} else {
-				// 未命中缓存
 				var shouldReplace bool
 				var matchReason string
 
-				// 1. 检查白名单 (最高优先级)
 				isFirewallWhitelisted := false
 				if len(h.config.FirewallUAWhitelist) > 0 {
 					for _, fw_keyword := range h.config.FirewallUAWhitelist {
@@ -194,11 +251,11 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 					h.fwManager.Add(destIP, destPort, h.config.FirewallIPSetName, h.config.FirewallType, 86400)
 					if h.config.FirewallDropOnMatch {
 						logrus.Debugf("[Handler] [%s] FirewallDropOnMatch enabled, dropping connection for protocol switch bypass.", destAddrPort)
+						request.Body.Close()
 						return
 					}
 					shouldReplace = false
 					matchReason = "Hit Firewall UA Whitelist"
-
 				} else {
 					isInWhiteList := false
 					for _, v := range h.config.Whitelist {
@@ -211,85 +268,77 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 					if isInWhiteList {
 						shouldReplace = false
 						matchReason = "Hit User-Agent Whitelist"
-					} else {
-						// 2. 根据模式进行匹配 (使用 h.config)
-						if h.config.ForceReplace {
-							// 强制模式
+					} else if h.config.ForceReplace {
+						shouldReplace = true
+						matchReason = "Force Replace Mode"
+					} else if h.config.EnableRegex {
+						if h.config.UARegexp != nil && h.config.UARegexp.MatchString(uaStr) {
 							shouldReplace = true
-							matchReason = "Force Replace Mode"
-						} else if h.config.EnableRegex {
-							// 正则模式
-							if h.config.UARegexp != nil && h.config.UARegexp.MatchString(uaStr) {
-								shouldReplace = true
-								matchReason = "Hit User-Agent Pattern"
-							} else {
-								shouldReplace = false
-								matchReason = "Not Hit User-Agent Pattern"
-							}
+							matchReason = "Hit User-Agent Pattern"
 						} else {
-							// 默认：关键词模式
 							shouldReplace = false
-							matchReason = "Not Hit User-Agent Keywords"
-							for _, keyword := range h.config.KeywordsList {
-								if strings.Contains(uaStr, keyword) {
-									shouldReplace = true
-									matchReason = "Hit User-Agent Keyword"
-									break
-								}
+							matchReason = "Not Hit User-Agent Pattern"
+						}
+					} else {
+						shouldReplace = false
+						matchReason = "Not Hit User-Agent Keywords"
+						for _, keyword := range h.config.KeywordsList {
+							if strings.Contains(uaStr, keyword) {
+								shouldReplace = true
+								matchReason = "Hit User-Agent Keyword"
+								break
 							}
 						}
 					}
 				}
-				// 3. 处理日志和缓存
+
 				if !shouldReplace {
 					logrus.Debugf("[Handler] [%s] %s: %s. ", destAddrPort, matchReason, uaStr)
 					if !isFirewallWhitelisted {
-						h.cache.Add(uaStr, uaStr) // 缓存不修改的UA
+						h.cache.Add(uaStr, uaStr)
 					}
 				} else {
 					logrus.Debugf("[Handler] [%s] %s: %s", destAddrPort, matchReason, uaStr)
-				}
-
-				// 根据 shouldReplace 标志执行操作
-				if shouldReplace {
-					// 调用 buildNewUA 来获取最终的 UA 字符串
 					finalUA := h.buildNewUA(uaStr, h.config.UserAgent, h.config.UARegexp, h.config.EnablePartialReplace)
-
 					request.Header.Set("User-Agent", finalUA)
 					h.stats.IncModifiedRequests()
 					if !isFirewallWhitelisted {
-						h.cache.Add(uaStr, finalUA) // 缓存修改的UA
+						h.cache.Add(uaStr, finalUA)
 					}
 
 					if h.config.ForceReplace {
 						logrus.Debugf("[Handler] [%s] UA modified (forced): %s -> %s", destAddrPort, uaStr, finalUA)
+					} else if h.config.EnablePartialReplace && finalUA != h.config.UserAgent {
+						logrus.Debugf("[Handler] [%s] UA partially modified: %s -> %s", destAddrPort, uaStr, finalUA)
 					} else {
-						if h.config.EnablePartialReplace && finalUA != h.config.UserAgent {
-							logrus.Debugf("[Handler] [%s] UA partially modified: %s -> %s", destAddrPort, uaStr, finalUA)
-						} else {
-							logrus.Debugf("[Handler] [%s] UA fully modified: %s -> %s", destAddrPort, uaStr, finalUA)
-						}
+						logrus.Debugf("[Handler] [%s] UA fully modified: %s -> %s", destAddrPort, uaStr, finalUA)
 					}
 				}
 			}
 		}
 
-		// 6. 写回目标
+		isTunnel := isTunnelUpgradeRequest(request)
+
 		if err := request.Write(dstWriter); err != nil {
 			logrus.Debugf("[Handler] [%s] HTTP write request error: %v", destAddrPort, err)
 			request.Body.Close()
 			return
 		}
-		// 7. 刷新缓冲区，确保请求头立即发送
 		if err := dstWriter.Flush(); err != nil {
 			logrus.Debugf("[Handler] [%s] Flush error after writing request: %v", destAddrPort, err)
 			request.Body.Close()
 			return
 		}
 
-		// 8. 关闭 Body，准备读取下一个 Keep-Alive 请求
 		request.Body.Close()
 		bodySize := request.ContentLength
-		logrus.Debugf("[Handler] [%s] Request processed, body size: %d. Waiting for next request...", destAddrPort, bodySize)
+		logrus.Debugf("[Handler] [%s] Request processed, body size: %d, tunnel: %v", destAddrPort, bodySize, isTunnel)
+
+		if isTunnel {
+			if _, err := io.Copy(dst, srcReader); err != nil && err != io.EOF {
+				logrus.Debugf("[Handler] [%s] Tunnel copy error: %v", destAddrPort, err)
+			}
+			return
+		}
 	}
 }

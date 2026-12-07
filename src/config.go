@@ -27,6 +27,7 @@ type Config struct {
 	CacheSize                  int
 	BufferSize                 int
 	PoolSize                   int
+	IdleTimeout                time.Duration // 连接空闲超时时间 (0 禁用)
 	FirewallUAWhitelist        []string      // 防火墙 UA 白名单
 	EnableFirewallUABypass     bool          // 启用防火墙非 HTTP 绕过
 	FirewallIPSetName          string        // 防火墙 set 名称
@@ -36,6 +37,18 @@ type Config struct {
 	FirewallTimeout            int           // 防火墙规则超时时间 (秒)
 	FirewallDecisionDelay      time.Duration // 防火墙决策延迟时间
 	FirewallHttpCooldownPeriod time.Duration // 防火墙 HTTP 冷却时间
+
+	// IPv6 支持
+	EnableIPv6 bool
+
+	// L3/L4 防检测 (TCX eBPF)
+	L3TTL       bool
+	L3TTLValue  int
+	L3IPID      bool
+	L3TCPTS     bool
+	L3TCPWin    bool
+	L3BlockQUIC bool
+	L3Ifaces    string
 }
 
 func NewConfig() (*Config, error) {
@@ -54,6 +67,7 @@ func NewConfig() (*Config, error) {
 		cacheSize                  int
 		bufferSize                 int
 		poolSize                   int
+		idleTimeout                time.Duration
 		firewallUAWhitelistArg     string
 		enableFirewallUABypass     bool
 		firewallIPSetName          string
@@ -63,9 +77,16 @@ func NewConfig() (*Config, error) {
 		firewallTimeout            int
 		firewallDecisionDelay      time.Duration
 		firewallHttpCooldownPeriod time.Duration
+		enableIPv6                 bool
+		l3TTL                      bool
+		l3TTLValue                 int
+		l3IPID                     bool
+		l3TCPTS                    bool
+		l3TCPWin                   bool
+		l3BlockQUIC                bool
+		l3Ifaces                   string
 	)
 
-	// 2. 注册 flag
 	flag.StringVar(&userAgent, "u", "FFF", "User-Agent string")
 	flag.IntVar(&port, "port", 8080, "TPROXY listen port")
 	flag.StringVar(&logLevel, "loglevel", "info", "Log level (debug, info, warn, error)")
@@ -84,6 +105,7 @@ func NewConfig() (*Config, error) {
 	flag.IntVar(&cacheSize, "cache-size", 1000, "LRU cache size")
 	flag.IntVar(&bufferSize, "buffer-size", 8192, "I/O buffer size (bytes)")
 	flag.IntVar(&poolSize, "p", 0, "Worker pool size (0 or less = one goroutine per connection)")
+	flag.DurationVar(&idleTimeout, "idle-timeout", defaultIdleTimeout, "Connection idle timeout duration (0 disables)")
 
 	// 防火墙绕过
 	flag.StringVar(&firewallUAWhitelistArg, "fw-ua-w", "", "Comma-separated User-Agent firewall whitelist keywords")
@@ -97,25 +119,41 @@ func NewConfig() (*Config, error) {
 	flag.DurationVar(&firewallDecisionDelay, "fw-decision-delay", 60*time.Second, "Firewall decision delay duration")
 	flag.DurationVar(&firewallHttpCooldownPeriod, "fw-http-cooldown", 1*time.Hour, "Firewall HTTP cooldown period")
 
-	// 3. 解析 flag
+	flag.BoolVar(&enableIPv6, "enable-ipv6", false, "Enable IPv6 UA rewrite, offload, and L3 TCX eBPF")
+
+	// L3/L4 TCX eBPF
+	flag.BoolVar(&l3TTL, "l3-ttl", false, "Enable TCX eBPF IPv4 TTL rewrite")
+	flag.IntVar(&l3TTLValue, "l3-ttl-value", 64, "Target IPv4 TTL value (1-255)")
+	flag.BoolVar(&l3IPID, "l3-ipid", false, "Enable TCX eBPF IPv4 ID zeroing")
+	flag.BoolVar(&l3TCPTS, "l3-tcpts", false, "Enable TCX eBPF TCP SYN Timestamp removal")
+	flag.BoolVar(&l3TCPWin, "l3-tcpwin", false, "Enable TCX eBPF TCP SYN Window rewrite (65535)")
+	flag.BoolVar(&l3BlockQUIC, "l3-block-quic", false, "Enable TCX eBPF egress UDP/443 QUIC blocking")
+	flag.StringVar(&l3Ifaces, "l3-ifaces", "wan", "Comma-separated egress interfaces for TCX eBPF (empty = auto-detect default route)")
+
 	flag.Parse()
 
-	// 4. 结构体
-	cfg := &Config{
-		UserAgent:            userAgent,
-		Port:                 port,
-		LogLevel:             logLevel,
-		ShowVer:              showVer,
-		LogFile:              logFile,
-		ForceReplace:         forceReplace,
-		EnableRegex:          enableRegex,
-		EnablePartialReplace: enablePartialReplace,
-		CacheSize:            cacheSize,
-		BufferSize:           bufferSize,
-		PoolSize:             poolSize,
-		Whitelist:            []string{},
-		KeywordsList:         []string{},
+	if idleTimeout < 0 {
+		return nil, fmt.Errorf("invalid idle-timeout: %s (must be >= 0)", idleTimeout)
+	}
+	if l3TTLValue < 1 || l3TTLValue > 255 {
+		return nil, fmt.Errorf("invalid l3-ttl-value: %d (must be 1..255)", l3TTLValue)
+	}
 
+	cfg := &Config{
+		UserAgent:                  userAgent,
+		Port:                       port,
+		LogLevel:                   logLevel,
+		ShowVer:                    showVer,
+		LogFile:                    logFile,
+		ForceReplace:               forceReplace,
+		EnableRegex:                enableRegex,
+		EnablePartialReplace:       enablePartialReplace,
+		CacheSize:                  cacheSize,
+		BufferSize:                 bufferSize,
+		PoolSize:                   poolSize,
+		IdleTimeout:                idleTimeout,
+		Whitelist:                  []string{},
+		KeywordsList:               []string{},
 		FirewallUAWhitelist:        []string{},
 		EnableFirewallUABypass:     enableFirewallUABypass,
 		FirewallIPSetName:          firewallIPSetName,
@@ -125,12 +163,18 @@ func NewConfig() (*Config, error) {
 		FirewallTimeout:            firewallTimeout,
 		FirewallDecisionDelay:      firewallDecisionDelay,
 		FirewallHttpCooldownPeriod: firewallHttpCooldownPeriod,
+		EnableIPv6:                 enableIPv6,
+		L3TTL:                      l3TTL,
+		L3TTLValue:                 l3TTLValue,
+		L3IPID:                     l3IPID,
+		L3TCPTS:                    l3TCPTS,
+		L3TCPWin:                   l3TCPWin,
+		L3BlockQUIC:                l3BlockQUIC,
+		L3Ifaces:                   l3Ifaces,
 	}
 
-	// 处理白名单
 	if whitelistArg != "" {
-		parts := strings.Split(whitelistArg, ",")
-		for _, s := range parts {
+		for _, s := range strings.Split(whitelistArg, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				cfg.Whitelist = append(cfg.Whitelist, s)
@@ -138,10 +182,8 @@ func NewConfig() (*Config, error) {
 		}
 	}
 
-	// 防火墙 UA 白名单
 	if firewallUAWhitelistArg != "" {
-		parts := strings.Split(firewallUAWhitelistArg, ",")
-		for _, s := range parts {
+		for _, s := range strings.Split(firewallUAWhitelistArg, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				cfg.FirewallUAWhitelist = append(cfg.FirewallUAWhitelist, s)
@@ -149,7 +191,6 @@ func NewConfig() (*Config, error) {
 		}
 	}
 
-	// 验证配置
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("invalid port: %d", cfg.Port)
 	}
@@ -160,9 +201,7 @@ func NewConfig() (*Config, error) {
 		return nil, fmt.Errorf("invalid cache size: %d", cfg.CacheSize)
 	}
 
-	// 根据模式处理 keywords 或 regex
 	if cfg.EnableRegex {
-		// 正则模式
 		cfg.UAPattern = "(?i)" + uaPattern
 		var err error
 		cfg.UARegexp, err = regexp.Compile(cfg.UAPattern)
@@ -170,8 +209,7 @@ func NewConfig() (*Config, error) {
 			return nil, fmt.Errorf("invalid User-Agent Regex Pattern: %w", err)
 		}
 	} else if !cfg.ForceReplace {
-		parts := strings.Split(keywords, ",")
-		for _, s := range parts {
+		for _, s := range strings.Split(keywords, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				cfg.KeywordsList = append(cfg.KeywordsList, s)
@@ -179,7 +217,6 @@ func NewConfig() (*Config, error) {
 		}
 	}
 
-	// 6. 返回配置实例
 	return cfg, nil
 }
 
@@ -192,8 +229,8 @@ func (c *Config) LogConfig(version string) {
 	logrus.Infof("Cache Size: %d", c.CacheSize)
 	logrus.Infof("Buffer Size: %d", c.BufferSize)
 	logrus.Infof("Worker Pool Size: %d", c.PoolSize)
+	logrus.Infof("Idle Timeout: %s", c.IdleTimeout)
 
-	// 日志
 	logrus.Infof("Firewall Type: %s", c.FirewallType)
 	logrus.Infof("Firewall IPSet Name: %s", c.FirewallIPSetName)
 	logrus.Infof("Firewall UA Whitelist: %v", c.FirewallUAWhitelist)
@@ -203,6 +240,9 @@ func (c *Config) LogConfig(version string) {
 	logrus.Infof("Firewall Rule Timeout (seconds): %d", c.FirewallTimeout)
 	logrus.Infof("Firewall Decision Delay: %s", c.FirewallDecisionDelay)
 	logrus.Infof("Firewall HTTP Cooldown Period: %s", c.FirewallHttpCooldownPeriod)
+	logrus.Infof("Enable IPv6 Anti-Detection: %v", c.EnableIPv6)
+	logrus.Infof("L3 TCX eBPF: ifaces=%q ipv6=%v ttl=%v(%d) ipid=%v tcpts=%v tcpwin=%v block_quic=%v",
+		c.L3Ifaces, c.EnableIPv6, c.L3TTL, c.L3TTLValue, c.L3IPID, c.L3TCPTS, c.L3TCPWin, c.L3BlockQUIC)
 
 	if c.ForceReplace {
 		logrus.Info("Mode: Force Replace (All)")

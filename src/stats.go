@@ -16,11 +16,21 @@ type Stats struct {
 	ModifiedRequests  atomic.Uint64 // 成功篡改总数
 	CacheHits         atomic.Uint64 // 缓存命中(修改)
 	CacheHitNoModify  atomic.Uint64 // 缓存命中(放行)
+	l3Status          atomic.Value  // L3 TCX eBPF 状态
 }
 
 // NewStats 创建一个新的 Stats 实例
 func NewStats() *Stats {
-	return &Stats{}
+	s := &Stats{}
+	s.l3Status.Store("disabled")
+	return s
+}
+
+func (s *Stats) SetL3Status(status string) {
+	if status == "" {
+		status = "disabled"
+	}
+	s.l3Status.Store(status)
 }
 
 func (s *Stats) AddActiveConnections(val uint64) {
@@ -57,10 +67,8 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 			modified := s.ModifiedRequests.Load()
 			cacheHitModify := s.CacheHits.Load()
 			cacheHitPass := s.CacheHitNoModify.Load()
+			l3Status, _ := s.l3Status.Load().(string)
 
-			// --- 2. 计算派生指标 ---
-
-			// 处理速率 (RPS)
 			now := time.Now()
 			intervalSeconds := now.Sub(lastCheckTime).Seconds()
 			var rps float64
@@ -68,26 +76,21 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 				requestsSinceLast := httpRequests - lastHttpRequests
 				rps = float64(requestsSinceLast) / intervalSeconds
 			}
-			// 更新下次计算所需的状态
 			lastHttpRequests = httpRequests
 			lastCheckTime = now
 
-			// 总缓存命中 = 缓存命中(修改) + 缓存命中(放行)
 			totalCacheHits := cacheHitModify + cacheHitPass
 
-			// 规则处理 = 请求总数 - 总缓存命中
 			var ruleProcessing uint64
 			if httpRequests > totalCacheHits {
 				ruleProcessing = httpRequests - totalCacheHits
 			}
 
-			// 直接放行 = 请求总数 - 成功修改
 			var directPass uint64
 			if httpRequests > modified {
 				directPass = httpRequests - modified
 			}
 
-			// 总缓存率 = 总缓存命中 / 请求总数 * 100%
 			var totalCacheRatio float64
 			if httpRequests > 0 {
 				totalCacheRatio = (float64(totalCacheHits) * 100) / float64(httpRequests)
@@ -102,7 +105,8 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 					"rule_processing:%d\n"+
 					"cache_hit_modify:%d\n"+
 					"cache_hit_pass:%d\n"+
-					"total_cache_ratio:%.2f\n",
+					"total_cache_ratio:%.2f\n"+
+					"l3_status:%s\n",
 				activeConn,
 				httpRequests,
 				rps,
@@ -112,6 +116,7 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 				cacheHitModify,
 				cacheHitPass,
 				totalCacheRatio,
+				l3Status,
 			)
 
 			err := os.WriteFile(filePath, []byte(content), 0644)

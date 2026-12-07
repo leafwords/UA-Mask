@@ -14,10 +14,14 @@ NFT_PATH="/tmp/UAmask_rules.nft" # .nft 文件的路径 (使用 /tmp/)
 
 # --- IPT (fw3) 变量 ---
 IPT="iptables"
+IP6T="ip6tables"
 CHAIN_PREROUTING="UAmask_prerouting"
 CHAIN_OUTPUT="UAmask_output"
 
 IPSET_NAME="UAmask_bypass_set"
+IPSET_NAME6="${IPSET_NAME}6"
+DEFAULT_BYPASS_IPS="10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16"
+DEFAULT_BYPASS_IPS6="::1/128 fe80::/10 fc00::/7 ff00::/8"
 
 # --- 防火墙检测 ---
 FW_TYPE=""
@@ -30,77 +34,105 @@ detect_firewall() {
     fi
 }
 
-# 脚本加载时执行防火墙检测
 detect_firewall
+
+# 收集 LAN 口的全局 IPv6 前缀/地址（兼容 NAT66 与上游前缀委派 PD）
+collect_lan_ipv6_bypass() {
+    local ifaces="$1"
+    local base="$2"
+    local extra=""
+    local iface item
+
+    for iface in $ifaces; do
+        if command -v ip >/dev/null 2>&1; then
+            for item in $(ip -6 route show dev "$iface" 2>/dev/null | awk '/^[0-9a-fA-F:]*\//{print $1}' | grep -viE '^(fe80|ff|::/)'); do
+                case " $base $extra " in
+                    *" $item "*) ;;
+                    *) extra="$extra $item" ;;
+                esac
+            done
+            for item in $(ip -6 addr show dev "$iface" scope global 2>/dev/null | awk '/inet6 /{print $2}' | cut -d/ -f1); do
+                case " $base $extra " in
+                    *" $item "*) ;;
+                    *) extra="$extra $item" ;;
+                esac
+            done
+        fi
+    done
+
+    echo "$base $extra" | awk '{for(i=1;i<=NF;i++) if(!seen[$i]++){out=out (out?" ":"") $i}} END{print out}'
+}
 
 # NFTABLES (fw4) 函数
 
-# 仅清理规则和 uci，不重载 (NFT helper)
 unset_firewall_rules_nft() {
-    rm -f "${NFT_PATH}" # 清理生成的规则文件
+    rm -f "${NFT_PATH}"
     uci -q delete firewall.${FW_CONFIG_NAME}
     uci commit firewall
 }
 
-# 清理防火墙规则并重载 (NFT)
 unset_firewall_nft() {
     logger -t "$NAME" "Removing firewall rules (nft)..."
     unset_firewall_rules_nft
     nft delete chain inet fw4 UAmask_prerouting_before 2>/dev/null || true
     nft delete chain inet fw4 UAmask_output_after 2>/dev/null || true
     nft delete set inet fw4 ${IPSET_NAME} 2>/dev/null || true
+    nft delete set inet fw4 ${IPSET_NAME6} 2>/dev/null || true
     fw4 reload >/dev/null 2>&1
     logger -t "$NAME" "Firewall rules removed (nft)."
 }
 
-# 自动管理防火墙规则 (NFT)
 set_firewall_nft() {
-    # 1. 确保旧规则被彻底清除
     unset_firewall_rules_nft
 
-    # 2. 从 UCI 读取配置
     config_load "$NAME"
-    local port
-    local iface_list
-    local bypass_gid
-    local bypass_ports_list
-    local bypass_ips_list
-    local force_replace
-    local proxy_host
-    local enable_firewall_set
+    local port iface_list bypass_gid bypass_ports_list bypass_ips_list bypass_ips6_list
+    local proxy_host enable_firewall_set enable_ipv6
 
     config_get port "main" "port" "12032"
     config_get iface_list "main" "iface" "br-lan"
     config_get bypass_gid "main" "bypass_gid" "65533"
     config_get bypass_ports_list "main" "bypass_ports" ""
-    config_get bypass_ips_list "main" "bypass_ips" ""
-    config_get_bool proxy_host "main" "proxy_host" ""
+    config_get bypass_ips_list "main" "bypass_ips" "$DEFAULT_BYPASS_IPS"
+    config_get bypass_ips6_list "main" "bypass_ips6" "$DEFAULT_BYPASS_IPS6"
+    config_get_bool proxy_host "main" "proxy_host" "0"
     config_get_bool enable_firewall_set "main" "enable_firewall_set" "0"
+    config_get_bool enable_ipv6 "main" "enable_ipv6" "0"
 
-    # 3. 格式化接口
+    [ -z "$bypass_ips_list" ] && bypass_ips_list="$DEFAULT_BYPASS_IPS"
+    [ -z "$bypass_ips6_list" ] && bypass_ips6_list="$DEFAULT_BYPASS_IPS6"
+
+    if [ "$enable_ipv6" = "1" ]; then
+        bypass_ips6_list="$(collect_lan_ipv6_bypass "$iface_list" "$bypass_ips6_list")"
+    fi
+
     local nft_ifaces
     set -- $iface_list
     if [ "$#" -eq 1 ]; then
-        nft_ifaces="\"$1\"" # 单个接口
+        nft_ifaces="\"$1\""
     else
-        nft_ifaces="{ $(echo "$iface_list" | sed -e 's/ /", "/g' -e 's/^/"/' -e 's/$/"/') }" # 多个接口
+        nft_ifaces="{ $(echo "$iface_list" | sed -e 's/ /", "/g' -e 's/^/"/' -e 's/$/"/') }"
     fi
 
-    # 4. 格式化豁免 IPs
-    local nft_ips_rule
+    local nft_ips_rule=""
     if [ -n "$bypass_ips_list" ]; then
-        local nft_ips
-        nft_ips="{ $(echo "$bypass_ips_list" | sed -e 's/ /, /g') }"
+        local nft_ips="{ $(echo "$bypass_ips_list" | sed -e 's/ /, /g') }"
         nft_ips_rule="ip daddr != $nft_ips \\"
     else
         nft_ips_rule="# No bypass IPs configured"
     fi
 
-    # 5. 格式化豁免 Ports
-    local nft_ports_rule
+    local nft_ips6_rule=""
+    if [ -n "$bypass_ips6_list" ]; then
+        local nft_ips6="{ $(echo "$bypass_ips6_list" | sed -e 's/ /, /g') }"
+        nft_ips6_rule="ip6 daddr != $nft_ips6 \\"
+    else
+        nft_ips6_rule="# No bypass IPv6 configured"
+    fi
+
+    local nft_ports_rule=""
     if [ -n "$bypass_ports_list" ]; then
-        local nft_ports
-        nft_ports="{ $(echo "$bypass_ports_list" | sed -e 's/ /, /g') }"
+        local nft_ports="{ $(echo "$bypass_ports_list" | sed -e 's/ /, /g') }"
         nft_ports_rule="tcp dport != $nft_ports \\"
     else
         nft_ports_rule="# No bypass ports configured"
@@ -116,22 +148,39 @@ set_firewall_nft() {
         logger -t "$NAME" "Ensuring nftables set '${IPSET_NAME}' exists..."
         nft add set inet fw4 ${IPSET_NAME} "{ type ipv4_addr . inet_service ; timeout 10m ;}"
         if [ $? -ne 0 ]; then
-             logger -t "$NAME" "Error: Failed to create nftables set '${IPSET_NAME}'. Domain bypass disabled."
-             enable_firewall_set="0"
+            logger -t "$NAME" "Error: Failed to create nftables set '${IPSET_NAME}'. Domain bypass disabled."
+            enable_firewall_set="0"
+        elif [ "$enable_ipv6" = "1" ]; then
+            nft add set inet fw4 ${IPSET_NAME6} "{ type ipv6_addr . inet_service ; timeout 10m ;}" || \
+                logger -t "$NAME" "Warning: Failed to create IPv6 nftables set '${IPSET_NAME6}'."
         fi
     fi
 
-    # 6. 动态写入 .nft 文件
 cat > "${NFT_PATH}" << EOF
 chain UAmask_prerouting_before {
     type nat hook prerouting priority dstnat - 1;
-    
-    $( [ "$enable_firewall_set" = "1" ] && echo "iifname $nft_ifaces ip protocol tcp ip daddr . tcp dport @$IPSET_NAME return" )
+
+    $( [ "$enable_firewall_set" = "1" ] && echo "iifname $nft_ifaces ip protocol tcp tcp dport != { 80, 8080, 8081 } ip daddr . tcp dport @$IPSET_NAME return" )
 
     iifname $nft_ifaces ip protocol tcp \\
     $nft_ips_rule
     $nft_ports_rule
     redirect to :$port
+EOF
+
+    if [ "$enable_ipv6" = "1" ]; then
+cat >> "${NFT_PATH}" << EOF
+
+    $( [ "$enable_firewall_set" = "1" ] && echo "iifname $nft_ifaces meta nfproto ipv6 meta l4proto tcp tcp dport != { 80, 8080, 8081 } ip6 daddr . tcp dport @$IPSET_NAME6 return" )
+
+    iifname $nft_ifaces meta nfproto ipv6 meta l4proto tcp \\
+    $nft_ips6_rule
+    $nft_ports_rule
+    redirect to :$port
+EOF
+    fi
+
+cat >> "${NFT_PATH}" << EOF
 }
 
 EOF
@@ -142,17 +191,29 @@ cat >> "${NFT_PATH}" << EOF
 chain UAmask_output_after {
     type nat hook output priority -100;
 
-    $( [ "$enable_firewall_set" = "1" ] && echo "ip protocol tcp ip daddr . tcp dport @$IPSET_NAME return" )
+    $( [ "$enable_firewall_set" = "1" ] && echo "ip protocol tcp tcp dport != { 80, 8080, 8081 } ip daddr . tcp dport @$IPSET_NAME return" )
 
-    ip protocol tcp \\
-    # 豁免局域网、环回、保留地址等
+    oifname != "tailscale*" ip protocol tcp \\
     $nft_ips_rule
-    # 豁免端口
     $nft_ports_rule
-    # 豁免 UAmask 自己的流量
-    # 同时豁免 OpenClash 的流量 (GID 65534)，防止循环
     meta skgid != { $bypass_gid, 65534 } \\
     redirect to :$port
+EOF
+
+        if [ "$enable_ipv6" = "1" ]; then
+cat >> "${NFT_PATH}" << EOF
+
+    $( [ "$enable_firewall_set" = "1" ] && echo "meta nfproto ipv6 meta l4proto tcp tcp dport != { 80, 8080, 8081 } ip6 daddr . tcp dport @$IPSET_NAME6 return" )
+
+    oifname != "tailscale*" meta nfproto ipv6 meta l4proto tcp \\
+    $nft_ips6_rule
+    $nft_ports_rule
+    meta skgid != { $bypass_gid, 65534 } \\
+    redirect to :$port
+EOF
+        fi
+
+cat >> "${NFT_PATH}" << EOF
 }
 
 EOF
@@ -160,8 +221,8 @@ EOF
     else
         logger -t "$NAME" "proxy_host is disabled. Skipping UAmask_output_after chain."
     fi
-    logger -t "$NAME" "Generated nftables rules at ${NFT_PATH}"
-    # 7. 注册防火墙规则
+
+    logger -t "$NAME" "Generated nftables rules at ${NFT_PATH} (IPv6=$enable_ipv6)"
     uci set firewall.${FW_CONFIG_NAME}="include"
     uci set firewall.${FW_CONFIG_NAME}.type="nftables"
     uci set firewall.${FW_CONFIG_NAME}.path="${NFT_PATH}"
@@ -175,48 +236,53 @@ EOF
 
 # IPTABLES (fw3) 函数
 
-# 清理防火墙规则并重载 (IPT)
 unset_firewall_ipt() {
     logger -t "$NAME" "Removing firewall rules (iptables)..."
-    
-    # 循环尝试删除跳转规则，直到成功或失败
+
     while $IPT -t nat -D PREROUTING -j $CHAIN_PREROUTING 2>/dev/null; do :; done
     while $IPT -t nat -D OUTPUT -j $CHAIN_OUTPUT 2>/dev/null; do :; done
-
-
     $IPT -t nat -F $CHAIN_PREROUTING 2>/dev/null || true
     $IPT -t nat -X $CHAIN_PREROUTING 2>/dev/null || true
-    
     $IPT -t nat -F $CHAIN_OUTPUT 2>/dev/null || true
     $IPT -t nat -X $CHAIN_OUTPUT 2>/dev/null || true
-    
+
+    if command -v "$IP6T" >/dev/null 2>&1; then
+        while $IP6T -t nat -D PREROUTING -j $CHAIN_PREROUTING 2>/dev/null; do :; done
+        while $IP6T -t nat -D OUTPUT -j $CHAIN_OUTPUT 2>/dev/null; do :; done
+        $IP6T -t nat -F $CHAIN_PREROUTING 2>/dev/null || true
+        $IP6T -t nat -X $CHAIN_PREROUTING 2>/dev/null || true
+        $IP6T -t nat -F $CHAIN_OUTPUT 2>/dev/null || true
+        $IP6T -t nat -X $CHAIN_OUTPUT 2>/dev/null || true
+    fi
+
     ipset destroy "$IPSET_NAME" 2>/dev/null || true
+    ipset destroy "$IPSET_NAME6" 2>/dev/null || true
 
     /etc/init.d/firewall reload >/dev/null 2>&1
     logger -t "$NAME" "Firewall rules removed (iptables)."
 }
 
-# 自动管理防火墙规则 (IPT)
 set_firewall_ipt() {
-    # 1. 确保旧规则被彻底清除
     unset_firewall_ipt
 
-    # 2. 从 UCI 读取配置 (此部分不变)
     config_load "$NAME"
-    local port
-    local iface_list
-    local bypass_gid
-    local bypass_ports_list
-    local bypass_ips_list
-    local proxy_host
-    local enable_firewall_set
+    local port iface_list bypass_gid bypass_ports_list bypass_ips_list bypass_ips6_list
+    local proxy_host enable_firewall_set enable_ipv6
 
     config_get port "main" "port" "12032"
     config_get iface_list "main" "iface" "br-lan"
     config_get bypass_gid "main" "bypass_gid" "65533"
     config_get bypass_ports_list "main" "bypass_ports" ""
-    config_get bypass_ips_list "main" "bypass_ips" ""
-    config_get_bool proxy_host "main" "proxy_host" ""
+    config_get bypass_ips_list "main" "bypass_ips" "$DEFAULT_BYPASS_IPS"
+    config_get bypass_ips6_list "main" "bypass_ips6" "$DEFAULT_BYPASS_IPS6"
+    config_get_bool proxy_host "main" "proxy_host" "0"
+    config_get_bool enable_ipv6 "main" "enable_ipv6" "0"
+    [ -z "$bypass_ips_list" ] && bypass_ips_list="$DEFAULT_BYPASS_IPS"
+    [ -z "$bypass_ips6_list" ] && bypass_ips6_list="$DEFAULT_BYPASS_IPS6"
+
+    if [ "$enable_ipv6" = "1" ]; then
+        bypass_ips6_list="$(collect_lan_ipv6_bypass "$iface_list" "$bypass_ips6_list")"
+    fi
 
     config_get_bool enable_firewall_set "main" "enable_firewall_set" "0"
     if [ "$enable_firewall_set" = "1" ]; then
@@ -226,19 +292,19 @@ set_firewall_ipt() {
         else
             logger -t "$NAME" "Creating ipset '$IPSET_NAME' for domain bypass..."
             ipset create "$IPSET_NAME" hash:ip,port timeout 600 -exist
+            if [ "$enable_ipv6" = "1" ]; then
+                ipset create "$IPSET_NAME6" hash:ip,port family inet6 timeout 600 -exist || true
+            fi
         fi
     fi
-    # --- IPTABLES 规则设置 ---
 
-    # 3. 创建自定义链
     $IPT -t nat -N $CHAIN_PREROUTING
     $IPT -t nat -N $CHAIN_OUTPUT
 
     if [ "$enable_firewall_set" = "1" ]; then
-        $IPT -t nat -A $CHAIN_PREROUTING -m set --match-set "$IPSET_NAME" dst,dst -j RETURN
+        $IPT -t nat -A $CHAIN_PREROUTING -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME" dst,dst -j RETURN
     fi
 
-    # 4. 填充 PREROUTING 链
     for iface in $iface_list; do
         for ip in $bypass_ips_list; do
             $IPT -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -d "$ip" -j RETURN
@@ -247,50 +313,67 @@ set_firewall_ipt() {
             local ipt_ports=$(echo "$bypass_ports_list" | sed 's/ /,/g')
             $IPT -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -m multiport --dports "$ipt_ports" -j RETURN
         fi
-        # 将剩余的 TCP 流量重定向到代理端口
         $IPT -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -j REDIRECT --to-port "$port"
     done
 
-    # 5. OUTPUT 链处理本机流量
     if [ "$proxy_host" = "1" ]; then
-        # 域名绕过规则
+        $IPT -t nat -A $CHAIN_OUTPUT -o tailscale+ -j RETURN
         if [ "$enable_firewall_set" = "1" ]; then
-            $IPT -t nat -A $CHAIN_OUTPUT -m set --match-set "$IPSET_NAME" dst -j RETURN
+            $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME" dst,dst -j RETURN
         fi
-        # 豁免 UAmask 自己的流量 (通过 GID)
         $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "$bypass_gid" -j RETURN
-        # 同时豁免 OpenClash 的流量 (GID 65534)，防止循环
         $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "65534" -j RETURN
-        
-        # 豁免指定的目标 IP
         for ip in $bypass_ips_list; do
             $IPT -t nat -A $CHAIN_OUTPUT -p tcp -d "$ip" -j RETURN
         done
-        
-        # 豁免指定的端口
         if [ -n "$bypass_ports_list" ]; then
             local ipt_ports=$(echo "$bypass_ports_list" | sed 's/ /,/g')
             $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m multiport --dports "$ipt_ports" -j RETURN
         fi
-
-        # 将剩余的 TCP 流量重定向到代理端口
         $IPT -t nat -A $CHAIN_OUTPUT -p tcp -j REDIRECT --to-port "$port"
-        
-        # 将自定义 OUTPUT 链挂载到内置的 OUTPUT 链
         $IPT -t nat -I OUTPUT 1 -j $CHAIN_OUTPUT
-        logger -t "$NAME" "proxy_host is enabled. Added iptables rules for OUTPUT chain."
-    else
-        logger -t "$NAME" "proxy_host is disabled. Skipping OUTPUT chain rules."
     fi
 
-    # 6. 将自定义 PREROUTING 链挂载到内置的 PREROUTING 链
     $IPT -t nat -I PREROUTING 1 -j $CHAIN_PREROUTING
-    
+
+    if [ "$enable_ipv6" = "1" ] && command -v "$IP6T" >/dev/null 2>&1; then
+        $IP6T -t nat -N $CHAIN_PREROUTING 2>/dev/null || true
+        $IP6T -t nat -N $CHAIN_OUTPUT 2>/dev/null || true
+        if [ "$enable_firewall_set" = "1" ]; then
+            $IP6T -t nat -A $CHAIN_PREROUTING -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME6" dst,dst -j RETURN
+        fi
+        for iface in $iface_list; do
+            for ip6 in $bypass_ips6_list; do
+                $IP6T -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -d "$ip6" -j RETURN
+            done
+            if [ -n "$bypass_ports_list" ]; then
+                local ipt6_ports=$(echo "$bypass_ports_list" | sed 's/ /,/g')
+                $IP6T -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -m multiport --dports "$ipt6_ports" -j RETURN
+            fi
+            $IP6T -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -j REDIRECT --to-port "$port"
+        done
+        $IP6T -t nat -I PREROUTING 1 -j $CHAIN_PREROUTING
+        if [ "$proxy_host" = "1" ]; then
+            $IP6T -t nat -A $CHAIN_OUTPUT -o tailscale+ -j RETURN
+            if [ "$enable_firewall_set" = "1" ]; then
+                $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME6" dst,dst -j RETURN
+            fi
+            $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "$bypass_gid" -j RETURN
+            $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "65534" -j RETURN
+            for ip6 in $bypass_ips6_list; do
+                $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -d "$ip6" -j RETURN
+            done
+            if [ -n "$bypass_ports_list" ]; then
+                local ipt6_ports=$(echo "$bypass_ports_list" | sed 's/ /,/g')
+                $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -m multiport --dports "$ipt6_ports" -j RETURN
+            fi
+            $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -j REDIRECT --to-port "$port"
+            $IP6T -t nat -I OUTPUT 1 -j $CHAIN_OUTPUT
+        fi
+    fi
+
     logger -t "$NAME" "Firewall rules (iptables) applied."
 }
-
-
-# 通用封装函数
 
 set_firewall() {
     if [ "$FW_TYPE" = "nft" ]; then
@@ -308,9 +391,6 @@ unset_firewall() {
     fi
 }
 
-# 通用服务函数 (启动、停止、组设置)
-
-# 检查并创建专用组
 setup_group() {
     config_load "$NAME"
     local bypass_gid
@@ -321,6 +401,24 @@ setup_group() {
     fi
 }
 
+validate_idle_timeout() {
+    local val="$1"
+    case "$val" in
+        0)
+            echo "0"
+            return 0
+            ;;
+        *)
+            if echo "$val" | grep -qE '^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$'; then
+                echo "$val"
+                return 0
+            fi
+            logger -t "$NAME" "Invalid idle_timeout '$val', falling back to 5m."
+            echo "5m"
+            return 0
+            ;;
+    esac
+}
 
 start_service() {
     logger -t "$NAME" "Starting $NAME with firewall $FW_TYPE..."
@@ -332,19 +430,22 @@ start_service() {
         return 1
     fi
 
-    local proxy_host
+    local proxy_host enable_ipv6
     config_get_bool proxy_host "main" "proxy_host" "0"
+    config_get_bool enable_ipv6 "main" "enable_ipv6" "0"
 
     if [ "$proxy_host" = "1" ]; then
-        setup_group 
+        setup_group
     fi
 
-    local port ua log_level log_file whitelist
+    local port ua log_level log_file whitelist idle_timeout
     config_get port "main" "port" "12032"
     config_get ua "main" "ua" "FFF"
     config_get log_level "main" "log_level" "info"
     config_get log_file "main" "log_file" "/tmp/UAmask/UAmask.log"
     config_get whitelist "main" "whitelist" ""
+    config_get idle_timeout "main" "idle_timeout" "5m"
+    idle_timeout="$(validate_idle_timeout "$idle_timeout")"
 
     local firewall_ua_whitelist
     local enable_firewall_set
@@ -359,36 +460,34 @@ start_service() {
     procd_set_param command "$PROG"
     procd_set_param limits nofile="65536 65536"
 
-    #  使用 append_param 逐个添加参数
     if [ "$proxy_host" = "1" ]; then
-        # 仅当 proxy_host 启用时，才以特定组运行
-        procd_set_param group "UAmask" 
+        procd_set_param group "UAmask"
         logger -t "$NAME" "Running as group 'UAmask' for host proxying."
     else
         logger -t "$NAME" "Running as default user (proxy_host is disabled)."
     fi
 
-    #  添加基础参数
     procd_append_param command -port "$port"
     procd_append_param command -u "$ua"
     procd_append_param command -loglevel "$log_level"
+    procd_append_param command -idle-timeout "$idle_timeout"
+    [ "$enable_ipv6" = "1" ] && procd_append_param command -enable-ipv6
     [ -n "$whitelist" ] && procd_append_param command -w "$whitelist"
     [ -n "$log_file" ] && procd_append_param command -log "$log_file"
 
-    # ipset参数
     if [ "$enable_firewall_set" = "1" ]; then
         logger -t "$NAME" "Firewall set feature enabled. Passing flags to service."
-        
+
         procd_append_param command -fw-type "$FW_TYPE"
         procd_append_param command -fw-set-name "$IPSET_NAME"
         config_get Firewall_drop_on_match "main" "Firewall_drop_on_match" "0"
-        
+
         if [ "$Firewall_drop_on_match" = "1" ]; then
             procd_append_param command -fw-drop
         fi
-        
+
         [ -n "$firewall_ua_whitelist" ] && procd_append_param command -fw-ua-w "$firewall_ua_whitelist"
-        
+
         if [ "$firewall_ua_bypass" = "1" ]; then
             procd_append_param command -fw-bypass
         fi
@@ -397,31 +496,52 @@ start_service() {
             config_get firewall_timeout "main" "firewall_timeout" "28800"
             config_get firewall_decision_delay "main" "firewall_decision_delay" "60"
 
-            # 参数检验
-            if [ "$firewall_nonhttp_threshold" -lt 1 ]; then
+            if [ "$firewall_nonhttp_threshold" -lt 1 ] 2>/dev/null; then
                 firewall_nonhttp_threshold=5
             fi
-            if [ "$firewall_timeout" -lt 60 ]; then
+            if [ "$firewall_timeout" -lt 60 ] 2>/dev/null; then
                 firewall_timeout=28800
             fi
-            if [ "$firewall_decision_delay" -lt 10 ]; then
-                firewall_decision_delay=60
-            fi 
+            if [ "$firewall_decision_delay" -lt 10 ] 2>/dev/null; then
+                logger -t "$NAME" "firewall_decision_delay ($firewall_decision_delay) < 10s, clamping to 10s."
+                firewall_decision_delay=10
+            fi
 
             procd_append_param command -fw-nonhttp-threshold "$firewall_nonhttp_threshold"
             procd_append_param command -fw-timeout "$firewall_timeout"
             procd_append_param command -fw-decision-delay "${firewall_decision_delay}s"
         fi
     else
-         logger -t "$NAME" "Firewall set feature disabled. Skipping firewall flags."
+        logger -t "$NAME" "Firewall set feature disabled. Skipping firewall flags."
     fi
 
+    # L3/L4 TCX eBPF 防检测参数
+    local l3_ifaces l3_ttl l3_ttl_value l3_ipid l3_tcpts l3_tcpwin l3_block_quic
+    config_get l3_ifaces "main" "l3_ifaces" "wan"
+    config_get_bool l3_ttl "main" "l3_rewrite_ttl" "0"
+    config_get l3_ttl_value "main" "l3_rewrite_ttl_value" "64"
+    config_get_bool l3_ipid "main" "l3_rewrite_ipid" "0"
+    config_get_bool l3_tcpts "main" "l3_rewrite_tcpts" "0"
+    config_get_bool l3_tcpwin "main" "l3_rewrite_tcpwin" "0"
+    config_get_bool l3_block_quic "main" "l3_rewrite_block_quic" "0"
 
-    #  处理“运行模式”
+    if [ "$l3_ttl_value" -lt 1 ] 2>/dev/null || [ "$l3_ttl_value" -gt 255 ] 2>/dev/null; then
+        l3_ttl_value=64
+    fi
+    procd_append_param command -l3-ifaces "$l3_ifaces"
+    procd_append_param command -l3-ttl-value "$l3_ttl_value"
+    [ "$l3_ttl" = "1" ] && procd_append_param command -l3-ttl
+    [ "$l3_ipid" = "1" ] && procd_append_param command -l3-ipid
+    [ "$l3_tcpts" = "1" ] && procd_append_param command -l3-tcpts
+    [ "$l3_tcpwin" = "1" ] && procd_append_param command -l3-tcpwin
+    [ "$l3_block_quic" = "1" ] && procd_append_param command -l3-block-quic
+
+    # 运行模式
     local operating_profile
-    config_get operating_profile "main" "operating_profile" "high_throughput"
+    config_get operating_profile "main" "operating_profile" "Low"
 
     local cache_size buffer_size pool_size gogc_value
+    gogc_value="100"
 
     case "$operating_profile" in
         Low)
@@ -430,7 +550,7 @@ start_service() {
             buffer_size=8192
             pool_size=200
             ;;
-        
+
         Medium)
             logger -t "$NAME" "Starting in Medium mode."
             cache_size=3000
@@ -461,20 +581,18 @@ start_service() {
             ;;
     esac
 
-    # 统一应用参数
     procd_append_param command -cache-size "$cache_size"
     procd_append_param command -buffer-size "$buffer_size"
     procd_append_param command -p "$pool_size"
 
-    # 仅当 gogc_value 不是默认值 100 时才设置 GOGC
     if [ "$gogc_value" != "100" ]; then
         procd_set_param env "GOGC=$gogc_value"
     fi
 
-    #  处理“匹配规则”
+    # 匹配规则
     local match_mode
     config_get match_mode "main" "match_mode" "keywords"
-    
+
     case "$match_mode" in
         "keywords")
             local keywords
@@ -486,7 +604,7 @@ start_service() {
             local ua_regex replace_method
             config_get ua_regex "main" "ua_regex" "(iPhone|iPad|Android|Macintosh|Windows|Linux)"
             config_get replace_method "main" "replace_method" "full"
-            
+
             logger -t "$NAME" "Using regex matching mode."
             procd_append_param command -enable-regex
             procd_append_param command -r "$ua_regex"
@@ -504,21 +622,17 @@ start_service() {
             ;;
     esac
 
-    #  设置其他 procd 参数
-    procd_set_param respawn    
-    procd_set_param stdout 1   
-    procd_set_param stderr 1  
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
 
     procd_close_instance
-    #  启动后自动设置防火墙
     set_firewall
 }
 
 stop_service() {
     logger -t "$NAME" "Stopping $NAME..."
-    # 停止服务时自动清理防火墙
     unset_firewall
-    # procd 会自动使用 pidfile 停止 start-stop-daemon
 }
 
 service_triggers() {

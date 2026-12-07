@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -10,26 +13,23 @@ import (
 )
 
 var (
-	version = "0.4.3"
+	version = "0.4.4"
 )
 
 func setupLogging(logLevel, logFile string) {
 	if logFile != "" {
-		// 如果指定了 -log 文件路径，则使用 lumberjack 进行文件滚动日志
 		logFileRotator := &lumberjack.Logger{
 			Filename:   logFile,
 			MaxSize:    1, // megabytes
 			MaxBackups: 3,
-			MaxAge:     7, //days
+			MaxAge:     7, // days
 			Compress:   false,
 		}
 		logrus.SetOutput(logFileRotator)
 	} else {
-		// 否则，输出到标准输出 (stdout)
 		logrus.SetOutput(os.Stdout)
 	}
 
-	//loglevel
 	level, err := logrus.ParseLevel(logLevel)
 	if err != nil {
 		logrus.Warnf("Invalid log level '%s', using 'info'", logLevel)
@@ -57,7 +57,22 @@ func main() {
 
 	config.LogConfig(version)
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	stats := NewStats()
+	l3Mgr, l3Err := StartL3TCManager(config)
+	if l3Err != nil {
+		logrus.Errorf("[L3-TCX] Failed to attach eBPF L3 rewrite (UA rewrite continues): %v", l3Err)
+	}
+	if l3Mgr != nil {
+		stats.SetL3Status(l3Mgr.Status())
+		defer func() {
+			if err := l3Mgr.Close(); err != nil {
+				logrus.Warnf("[L3-TCX] Failed to detach cleanly: %v", err)
+			}
+		}()
+	}
 	stats.StartWriter("/tmp/UAmask.stats", 5*time.Second)
 
 	uaCache, err := lru.New[string, string](config.CacheSize)
@@ -72,8 +87,7 @@ func main() {
 
 	server := NewServer(config, handler)
 
-	// Run() 会阻塞，直到发生致命错误
-	if err := server.Run(); err != nil {
+	if err := server.Run(ctx); err != nil {
 		logrus.Fatalf("Server failed to run: %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -21,20 +22,40 @@ func NewServer(config *Config, handler *HTTPHandler) *Server {
 	}
 }
 
-func (s *Server) Run() error {
-	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(0, 0, 0, 0), Port: s.config.Port})
+func submitToPool(ctx context.Context, connChan chan<- *net.TCPConn, conn *net.TCPConn) bool {
+	select {
+	case connChan <- conn:
+		return true
+	case <-ctx.Done():
+		_ = conn.Close()
+		return false
+	default:
+		logrus.Debugf("[server] Worker pool full, rejecting connection from %s", conn.RemoteAddr())
+		_ = conn.Close()
+		return true
+	}
+}
+
+func (s *Server) Run(ctx context.Context) error {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: nil, Port: s.config.Port})
 	if err != nil {
 		return fmt.Errorf("listen failed: %v", err)
 	}
 	defer listener.Close()
-	logrus.Infof("REDIRECT proxy server listening on 0.0.0.0:%d", s.config.Port)
+
+	go func() {
+		<-ctx.Done()
+		_ = listener.Close()
+	}()
+
+	logrus.Infof("REDIRECT proxy server listening on [::]:%d (dual-stack)", s.config.Port)
 
 	if s.config.PoolSize > 0 {
 		// --- Worker Pool 模式 ---
 		logrus.Infof("Starting in Worker Pool Mode (size: %d)", s.config.PoolSize)
 		connChan := make(chan *net.TCPConn, s.config.PoolSize)
+		defer close(connChan)
 
-		// 启动指定数量的 worker goroutine
 		for i := 0; i < s.config.PoolSize; i++ {
 			go func(workerID int) {
 				for conn := range connChan {
@@ -45,38 +66,44 @@ func (s *Server) Run() error {
 			}(i)
 		}
 
-		// Accept 循环 (生产者)
 		for {
 			conn, err := listener.AcceptTCP()
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
 				logrus.Warnf("Accept error: %v; retrying...", err)
 				time.Sleep(5 * time.Millisecond)
 				continue
 			}
-			connChan <- conn
+			if !submitToPool(ctx, connChan, conn) {
+				return nil
+			}
 		}
+	}
 
-	} else {
-		// --- 默认模式---
-		logrus.Info("Starting in Default Mode (one goroutine per connection)")
-		for {
-			conn, err := listener.AcceptTCP()
-			if err != nil {
-				logrus.Warnf("Accept error: %v; retrying...", err)
-				time.Sleep(5 * time.Millisecond)
-				continue
+	// --- 默认模式 ---
+	logrus.Info("Starting in Default Mode (one goroutine per connection)")
+	for {
+		conn, err := listener.AcceptTCP()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
-			go s.handleConnection(conn)
+			logrus.Warnf("Accept error: %v; retrying...", err)
+			time.Sleep(5 * time.Millisecond)
+			continue
 		}
+		go s.handleConnection(conn)
 	}
 }
 
 func (s *Server) handleConnection(clientConn *net.TCPConn) {
-
 	s.handler.stats.AddActiveConnections(1)
+	clientIOConn := wrapIdleConn(clientConn, s.config.IdleTimeout)
 	defer func() {
 		s.handler.stats.AddActiveConnections(^uint64(0)) // 减 1
-		clientConn.Close()
+		_ = clientIOConn.Close()
 	}()
 
 	originalDst, err := getOriginalDst(clientConn)
@@ -93,31 +120,28 @@ func (s *Server) handleConnection(clientConn *net.TCPConn) {
 		clientConn.LocalAddr().String(),
 		destAddrPort)
 
-	// 开启客户端 KeepAlive，移除原来的应用层超时
 	clientConn.SetKeepAlive(true)
 	clientConn.SetKeepAlivePeriod(3 * time.Minute)
 
 	dialer := net.Dialer{
-		Timeout:   30 * time.Second, // 握手超时
-		KeepAlive: 3 * time.Minute,  // 保持长连接
+		Timeout:   30 * time.Second,
+		KeepAlive: 3 * time.Minute,
 	}
 	serverConn, err := dialer.Dial("tcp", destAddrPort)
-
 	if err != nil {
 		logrus.Debugf("[server] Failed to connect to %s: %v", destAddrPort, err)
 		return
 	}
-	defer serverConn.Close()
+	serverIOConn := wrapIdleConn(serverConn, s.config.IdleTimeout)
+	defer serverIOConn.Close()
 
-	clientIOConn := net.Conn(clientConn)
-	serverIOConn := serverConn
-
-	// 双向转发数据
 	done := make(chan struct{}, 2)
 
 	// 客户端 -> 服务器 (调用 handler 修改 UA)
 	go func() {
-		defer serverConn.(*net.TCPConn).CloseWrite()
+		if tcpConn, ok := serverConn.(*net.TCPConn); ok {
+			defer tcpConn.CloseWrite()
+		}
 		s.handler.ModifyAndForward(serverIOConn, clientIOConn, destAddrPort, originalDst.IP.String(), originalDst.Port)
 		done <- struct{}{}
 	}()
@@ -125,11 +149,10 @@ func (s *Server) handleConnection(clientConn *net.TCPConn) {
 	// 服务器 -> 客户端 (直接转发)
 	go func() {
 		defer clientConn.CloseWrite()
-		io.Copy(clientIOConn, serverIOConn)
+		_, _ = io.Copy(clientIOConn, serverIOConn)
 		done <- struct{}{}
 	}()
 
-	// 等待两个方向的转发完成
 	<-done
 	<-done
 }
