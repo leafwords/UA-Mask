@@ -34,7 +34,7 @@ UAmask = Map("UAmask",
         display: none !important;
     }
     </style>
-        <a href="https://github.com/Zesuy/UA-Mask" target="_blank">版本：0.4.4-r4 (TCX-L3 + Desync + IPv6)</a>
+        <a href="https://github.com/Zesuy/UA-Mask" target="_blank">版本：0.4.4-r5 (TCX-L3 + Desync + IPv6)</a>
         <br>
         用于修改 User-Agent 的透明代理（REDIRECT + TCX eBPF L3 防检测）。
         <br>
