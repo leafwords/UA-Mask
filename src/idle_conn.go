@@ -1,21 +1,23 @@
 package main
 
 import (
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const defaultIdleTimeout = 5 * time.Minute
+const (
+	defaultIdleTimeout = 90 * time.Second
+	spliceChunkSize    = 256 * 1024
+)
 
 type idleConn struct {
 	net.Conn
-	timeout  time.Duration
-	start    time.Time
-	lastSeen atomic.Int64
-	stop     chan struct{}
-	once     sync.Once
+	timeout      time.Duration
+	refreshEvery time.Duration
+	lastDeadline atomic.Int64
 }
 
 func clampIdleTick(timeout, tick time.Duration) time.Duration {
@@ -42,54 +44,39 @@ func wrapIdleConnWithTick(conn net.Conn, timeout, tick time.Duration) net.Conn {
 	if conn == nil || timeout <= 0 {
 		return conn
 	}
-	c := &idleConn{
-		Conn:    conn,
-		timeout: timeout,
-		start:   time.Now(),
-		stop:    make(chan struct{}),
+	refreshEvery := clampIdleTick(timeout, tick)
+	if timeout >= 2*time.Second && refreshEvery > 10*time.Second {
+		refreshEvery = 10 * time.Second
+	} else if timeout < 2*time.Second {
+		refreshEvery = 0
 	}
-	c.lastSeen.Store(0)
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	go c.watch(clampIdleTick(timeout, tick))
+	now := time.Now()
+	c := &idleConn{
+		Conn:         conn,
+		timeout:      timeout,
+		refreshEvery: refreshEvery,
+	}
+	c.lastDeadline.Store(now.UnixNano())
+	_ = conn.SetDeadline(now.Add(timeout))
 	return c
 }
 
+func (c *idleConn) Underlying() net.Conn {
+	return c.Conn
+}
+
 func (c *idleConn) touch() {
-	elapsed := int64(time.Since(c.start))
-	if elapsed < 0 {
-		elapsed = 0
+	if c.timeout <= 0 {
+		return
 	}
-	c.lastSeen.Store(elapsed)
-}
-
-func (c *idleConn) idle() time.Duration {
-	elapsed := time.Since(c.start)
-	if elapsed < 0 {
-		elapsed = 0
+	now := time.Now()
+	nowNano := now.UnixNano()
+	last := c.lastDeadline.Load()
+	if c.refreshEvery > 0 && nowNano-last < int64(c.refreshEvery) {
+		return
 	}
-	last := time.Duration(c.lastSeen.Load())
-	if elapsed < last {
-		return 0
-	}
-	return elapsed - last
-}
-
-func (c *idleConn) watch(tick time.Duration) {
-	ticker := time.NewTicker(tick)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-c.stop:
-			return
-		case <-ticker.C:
-			idleDur := c.idle()
-			if idleDur >= c.timeout {
-				_ = c.Conn.SetDeadline(time.Now())
-				return
-			}
-			_ = c.Conn.SetDeadline(time.Now().Add(c.timeout - idleDur))
-		}
+	if c.lastDeadline.CompareAndSwap(last, nowNano) {
+		_ = c.Conn.SetDeadline(now.Add(c.timeout))
 	}
 }
 
@@ -109,11 +96,101 @@ func (c *idleConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *idleConn) Close() error {
-	var err error
-	c.once.Do(func() {
-		close(c.stop)
-		err = c.Conn.Close()
-	})
-	return err
+func unwrapTCPConn(c net.Conn) (*net.TCPConn, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if ic, ok := c.(*idleConn); ok {
+		c = ic.Underlying()
+	}
+	tc, ok := c.(*net.TCPConn)
+	return tc, ok
+}
+
+// forwardStream forwards bytes from src to dst without per-connection heap allocations.
+// When both endpoints are *net.TCPConn, it chunks transfers via (*net.TCPConn).ReadFrom
+// over io.LimitReader so Linux Go uses splice(2) zero-copy while still enforcing idleTimeout.
+func forwardStream(dst, src net.Conn, idleTimeout time.Duration, lastActive *atomic.Int64, copyBufPool *sync.Pool) (int64, error) {
+	if dstTCP, ok1 := unwrapTCPConn(dst); ok1 {
+		if srcTCP, ok2 := unwrapTCPConn(src); ok2 {
+			var total int64
+			for {
+				if idleTimeout > 0 {
+					dl := time.Now().Add(idleTimeout)
+					_ = srcTCP.SetReadDeadline(dl)
+					_ = dstTCP.SetWriteDeadline(dl)
+				}
+				n, err := dstTCP.ReadFrom(io.LimitReader(srcTCP, spliceChunkSize))
+				if n > 0 {
+					total += n
+					if lastActive != nil {
+						lastActive.Store(time.Now().UnixNano())
+					}
+				}
+				if err == nil {
+					if n == 0 {
+						return total, nil
+					}
+					continue
+				}
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					if idleTimeout > 0 && (n > 0 || (lastActive != nil && time.Since(time.Unix(0, lastActive.Load())) < idleTimeout)) {
+						continue
+					}
+					return total, err
+				}
+				return total, err
+			}
+		}
+	}
+
+	var bufPtr *[]byte
+	if copyBufPool != nil {
+		if v := copyBufPool.Get(); v != nil {
+			bufPtr = v.(*[]byte)
+		}
+	}
+	if bufPtr == nil {
+		b := make([]byte, 8192)
+		bufPtr = &b
+	} else {
+		defer copyBufPool.Put(bufPtr)
+	}
+	buf := *bufPtr
+
+	var total int64
+	for {
+		if idleTimeout > 0 {
+			dl := time.Now().Add(idleTimeout)
+			_ = src.SetReadDeadline(dl)
+			_ = dst.SetWriteDeadline(dl)
+		}
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			if lastActive != nil {
+				lastActive.Store(time.Now().UnixNano())
+			}
+			nw, werr := dst.Write(buf[:nr])
+			if nw > 0 {
+				total += int64(nw)
+			}
+			if werr != nil {
+				return total, werr
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+				if idleTimeout > 0 && lastActive != nil && time.Since(time.Unix(0, lastActive.Load())) < idleTimeout {
+					continue
+				}
+			}
+			if rerr == io.EOF {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
 }

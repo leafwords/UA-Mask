@@ -36,6 +36,9 @@ type DesyncManager struct {
 	reorderCount atomic.Uint64
 	injectCount  atomic.Uint64
 	wg           sync.WaitGroup
+
+	reorderBufPool sync.Pool
+	injectBufPool  sync.Pool
 }
 
 func StartDesyncManager(cfg *Config) (*DesyncManager, error) {
@@ -47,6 +50,18 @@ func StartDesyncManager(cfg *Config) (*DesyncManager, error) {
 		cfg:    cfg,
 		rawFD4: -1,
 		rawFD6: -1,
+		reorderBufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 0, 1600)
+				return &b
+			},
+		},
+		injectBufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, 0, 128)
+				return &b
+			},
+		},
 	}
 
 	if cfg.DesyncReorder {
@@ -121,7 +136,7 @@ func openRawSocket(family int) (int, error) {
 func (m *DesyncManager) startQueue(queueNum uint16, maxPacketLen uint32, workers int, fn func(*nfq.Nfqueue, nfq.Attribute)) (*nfq.Nfqueue, context.CancelFunc, []chan nfq.Attribute, error) {
 	nfCfg := nfq.Config{
 		NfQueue:      queueNum,
-		MaxQueueLen:  1024,
+		MaxQueueLen:  256,
 		MaxPacketLen: maxPacketLen,
 		Copymode:     nfq.NfQnlCopyPacket,
 	}
@@ -129,14 +144,14 @@ func (m *DesyncManager) startQueue(queueNum uint16, maxPacketLen uint32, workers
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := nf.Con.SetReadBuffer(512 * 1024); err != nil {
+	if err := nf.Con.SetReadBuffer(256 * 1024); err != nil {
 		logrus.Debugf("[Desync] nf.Con.SetReadBuffer failed: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	chans := make([]chan nfq.Attribute, workers)
 	for i := 0; i < workers; i++ {
-		ch := make(chan nfq.Attribute, 256)
+		ch := make(chan nfq.Attribute, 64)
 		chans[i] = ch
 		m.wg.Add(1)
 		go func(c <-chan nfq.Attribute) {
@@ -165,7 +180,7 @@ func (m *DesyncManager) startQueue(queueNum uint16, maxPacketLen uint32, workers
 				return 0
 			}
 			if strings.Contains(e.Error(), "no buffer space available") {
-				_ = nf.Con.SetReadBuffer(1024 * 1024)
+				logrus.Debugf("[Desync] nfqueue(%d) rcvbuf drop: %v", queueNum, e)
 			} else {
 				logrus.Warnf("[Desync] nfqueue(%d) error: %v", queueNum, e)
 			}
@@ -194,7 +209,10 @@ func (m *DesyncManager) handleReorder(nf *nfq.Nfqueue, a nfq.Attribute) {
 		return
 	}
 
-	altered, changed, err := BuildReorderPacket(*a.Payload)
+	bufPtr := m.reorderBufPool.Get().(*[]byte)
+	defer m.reorderBufPool.Put(bufPtr)
+
+	altered, changed, err := BuildReorderPacketInto(*a.Payload, *bufPtr)
 	if err != nil {
 		logrus.Debugf("[Desync] BuildReorderPacket error: %v", err)
 		_ = nf.SetVerdict(id, nfq.NfAccept)
@@ -221,7 +239,10 @@ func (m *DesyncManager) handleInject(nf *nfq.Nfqueue, a nfq.Attribute) {
 		return
 	}
 
-	pkt, dstIP, isIPv6, ok := BuildInjectPacket(*a.Payload, uint8(m.cfg.DesyncInjectTTL), m.randomData[:])
+	bufPtr := m.injectBufPool.Get().(*[]byte)
+	defer m.injectBufPool.Put(bufPtr)
+
+	pkt, dstIP, isIPv6, ok := BuildInjectPacketInto(*a.Payload, uint8(m.cfg.DesyncInjectTTL), m.randomData[:], *bufPtr)
 	if !ok {
 		return
 	}

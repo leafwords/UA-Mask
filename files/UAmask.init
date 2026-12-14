@@ -89,7 +89,7 @@ set_firewall_nft() {
     unset_firewall_rules_nft
 
     config_load "$NAME"
-    local port iface_list bypass_gid bypass_ports_list bypass_ips_list bypass_ips6_list
+    local port iface_list bypass_gid bypass_ports_list bypass_high_ports bypass_ips_list bypass_ips6_list
     local proxy_host enable_firewall_set enable_ipv6
     local desync_reorder desync_reorder_bytes desync_reorder_packets
     local desync_inject desync_inject_ttl desync_ports
@@ -98,6 +98,7 @@ set_firewall_nft() {
     config_get iface_list "main" "iface" "br-lan"
     config_get bypass_gid "main" "bypass_gid" "65533"
     config_get bypass_ports_list "main" "bypass_ports" ""
+    config_get_bool bypass_high_ports "main" "bypass_high_ports" "1"
     config_get bypass_ips_list "main" "bypass_ips" "$DEFAULT_BYPASS_IPS"
     config_get bypass_ips6_list "main" "bypass_ips6" "$DEFAULT_BYPASS_IPS6"
     config_get_bool proxy_host "main" "proxy_host" "0"
@@ -108,7 +109,7 @@ set_firewall_nft() {
     config_get desync_reorder_packets "main" "desync_reorder_packets" "8"
     config_get_bool desync_inject "main" "desync_inject" "0"
     config_get desync_inject_ttl "main" "desync_inject_ttl" "3"
-    config_get desync_ports "main" "desync_ports" ""
+    config_get desync_ports "main" "desync_ports" "80,443"
 
     [ "$desync_reorder_bytes" -gt 64 ] 2>/dev/null || desync_reorder_bytes=1500
     [ "$desync_reorder_packets" -ge 1 ] 2>/dev/null || desync_reorder_packets=8
@@ -154,6 +155,12 @@ set_firewall_nft() {
         nft_ports_rule="# No bypass ports configured"
     fi
 
+    nft delete chain inet fw4 UAmask_prerouting_before 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_output_after 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_reorder 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_inject 2>/dev/null || true
+    nft delete chain inet fw4 UAmask_desync_raw_output 2>/dev/null || true
+
     > "${NFT_PATH}"
     if [ "$enable_firewall_set" = "1" ] && ! command -v nft >/dev/null 2>&1; then
         logger -t "$NAME" "Error: 'nft' command (nftables) is not installed. Domain bypass disabled."
@@ -161,13 +168,15 @@ set_firewall_nft() {
     fi
 
     if [ "$enable_firewall_set" = "1" ]; then
-        logger -t "$NAME" "Ensuring nftables set '${IPSET_NAME}' exists..."
-        nft add set inet fw4 ${IPSET_NAME} "{ type ipv4_addr . inet_service ; timeout 10m ;}"
+        logger -t "$NAME" "Ensuring nftables set '${IPSET_NAME}' exists (size 4096)..."
+        nft delete set inet fw4 ${IPSET_NAME} 2>/dev/null || true
+        nft delete set inet fw4 ${IPSET_NAME6} 2>/dev/null || true
+        nft add set inet fw4 ${IPSET_NAME} "{ type ipv4_addr . inet_service ; size 4096 ; timeout 10m ;}"
         if [ $? -ne 0 ]; then
             logger -t "$NAME" "Error: Failed to create nftables set '${IPSET_NAME}'. Domain bypass disabled."
             enable_firewall_set="0"
         elif [ "$enable_ipv6" = "1" ]; then
-            nft add set inet fw4 ${IPSET_NAME6} "{ type ipv6_addr . inet_service ; timeout 10m ;}" || \
+            nft add set inet fw4 ${IPSET_NAME6} "{ type ipv6_addr . inet_service ; size 4096 ; timeout 10m ;}" || \
                 logger -t "$NAME" "Warning: Failed to create IPv6 nftables set '${IPSET_NAME6}'."
         fi
     fi
@@ -177,6 +186,7 @@ chain UAmask_prerouting_before {
     type nat hook prerouting priority dstnat - 1;
 
     $( [ "$enable_firewall_set" = "1" ] && echo "iifname $nft_ifaces ip protocol tcp tcp dport != { 80, 8080, 8081 } ip daddr . tcp dport @$IPSET_NAME return" )
+    $( [ "$bypass_high_ports" = "1" ] && echo "iifname $nft_ifaces meta l4proto tcp tcp dport >= 10000 return" )
 
     iifname $nft_ifaces ip protocol tcp \\
     $nft_ips_rule
@@ -210,6 +220,7 @@ chain UAmask_output_after {
     meta mark 0xc91 return
 
     $( [ "$enable_firewall_set" = "1" ] && echo "ip protocol tcp tcp dport != { 80, 8080, 8081 } ip daddr . tcp dport @$IPSET_NAME return" )
+    $( [ "$bypass_high_ports" = "1" ] && echo "meta l4proto tcp tcp dport >= 10000 return" )
 
     oifname != "tailscale*" ip protocol tcp \\
     $nft_ips_rule
@@ -265,6 +276,8 @@ chain UAmask_desync_reorder {
     $( [ -n "$desync_port_set" ] && echo "tcp dport != { $desync_port_set } return" )
     ip daddr { $desync_lan4 } return
     $( [ "$enable_ipv6" = "1" ] && echo "ip6 daddr { $desync_lan6 } return" )
+    $( [ "$enable_firewall_set" = "1" ] && echo "ip daddr . tcp dport @$IPSET_NAME return" )
+    $( [ "$enable_firewall_set" = "1" ] && [ "$enable_ipv6" = "1" ] && echo "ip6 daddr . tcp dport @$IPSET_NAME6 return" )
     meta nfproto ipv4 meta l4proto tcp ct state established ct direction original ip length > 41 ct bytes < $desync_reorder_bytes ct packets < $desync_reorder_packets counter queue num 10901 bypass
     $( [ "$enable_ipv6" = "1" ] && echo "meta nfproto ipv6 meta l4proto tcp ct state established ct direction original ip6 length > 21 ct bytes < $desync_reorder_bytes ct packets < $desync_reorder_packets counter queue num 10901 bypass" )
 }
@@ -289,6 +302,8 @@ chain UAmask_desync_inject {
     $( [ -n "$desync_port_set" ] && echo "tcp sport != { $desync_port_set } return" )
     ip saddr { $desync_lan4 } return
     $( [ "$enable_ipv6" = "1" ] && echo "ip6 saddr { $desync_lan6 } return" )
+    $( [ "$enable_firewall_set" = "1" ] && echo "ip saddr . tcp sport @$IPSET_NAME return" )
+    $( [ "$enable_firewall_set" = "1" ] && [ "$enable_ipv6" = "1" ] && echo "ip6 saddr . tcp sport @$IPSET_NAME6 return" )
     meta nfproto ipv4 meta l4proto tcp ct direction reply tcp flags syn,ack / syn,ack counter queue num 10902 bypass
     $( [ "$enable_ipv6" = "1" ] && echo "meta nfproto ipv6 meta l4proto tcp ct direction reply tcp flags syn,ack / syn,ack counter queue num 10902 bypass" )
 }
@@ -344,13 +359,14 @@ set_firewall_ipt() {
     unset_firewall_ipt
 
     config_load "$NAME"
-    local port iface_list bypass_gid bypass_ports_list bypass_ips_list bypass_ips6_list
+    local port iface_list bypass_gid bypass_ports_list bypass_high_ports bypass_ips_list bypass_ips6_list
     local proxy_host enable_firewall_set enable_ipv6
 
     config_get port "main" "port" "12032"
     config_get iface_list "main" "iface" "br-lan"
     config_get bypass_gid "main" "bypass_gid" "65533"
     config_get bypass_ports_list "main" "bypass_ports" ""
+    config_get_bool bypass_high_ports "main" "bypass_high_ports" "1"
     config_get bypass_ips_list "main" "bypass_ips" "$DEFAULT_BYPASS_IPS"
     config_get bypass_ips6_list "main" "bypass_ips6" "$DEFAULT_BYPASS_IPS6"
     config_get_bool proxy_host "main" "proxy_host" "0"
@@ -382,6 +398,9 @@ set_firewall_ipt() {
     if [ "$enable_firewall_set" = "1" ]; then
         $IPT -t nat -A $CHAIN_PREROUTING -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME" dst,dst -j RETURN
     fi
+    if [ "$bypass_high_ports" = "1" ]; then
+        $IPT -t nat -A $CHAIN_PREROUTING -p tcp --dport 10000:65535 -j RETURN
+    fi
 
     for iface in $iface_list; do
         for ip in $bypass_ips_list; do
@@ -398,6 +417,9 @@ set_firewall_ipt() {
         $IPT -t nat -A $CHAIN_OUTPUT -o tailscale+ -j RETURN
         if [ "$enable_firewall_set" = "1" ]; then
             $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME" dst,dst -j RETURN
+        fi
+        if [ "$bypass_high_ports" = "1" ]; then
+            $IPT -t nat -A $CHAIN_OUTPUT -p tcp --dport 10000:65535 -j RETURN
         fi
         $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "$bypass_gid" -j RETURN
         $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "65534" -j RETURN
@@ -420,6 +442,9 @@ set_firewall_ipt() {
         if [ "$enable_firewall_set" = "1" ]; then
             $IP6T -t nat -A $CHAIN_PREROUTING -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME6" dst,dst -j RETURN
         fi
+        if [ "$bypass_high_ports" = "1" ]; then
+            $IP6T -t nat -A $CHAIN_PREROUTING -p tcp --dport 10000:65535 -j RETURN
+        fi
         for iface in $iface_list; do
             for ip6 in $bypass_ips6_list; do
                 $IP6T -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -d "$ip6" -j RETURN
@@ -435,6 +460,9 @@ set_firewall_ipt() {
             $IP6T -t nat -A $CHAIN_OUTPUT -o tailscale+ -j RETURN
             if [ "$enable_firewall_set" = "1" ]; then
                 $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME6" dst,dst -j RETURN
+            fi
+            if [ "$bypass_high_ports" = "1" ]; then
+                $IP6T -t nat -A $CHAIN_OUTPUT -p tcp --dport 10000:65535 -j RETURN
             fi
             $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "$bypass_gid" -j RETURN
             $IP6T -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "65534" -j RETURN
@@ -491,8 +519,8 @@ validate_idle_timeout() {
                 echo "$val"
                 return 0
             fi
-            logger -t "$NAME" "Invalid idle_timeout '$val', falling back to 5m."
-            echo "5m"
+            logger -t "$NAME" "Invalid idle_timeout '$val', falling back to 90s."
+            echo "90s"
             return 0
             ;;
     esac
@@ -522,7 +550,7 @@ start_service() {
     config_get log_level "main" "log_level" "info"
     config_get log_file "main" "log_file" "/tmp/UAmask/UAmask.log"
     config_get whitelist "main" "whitelist" ""
-    config_get idle_timeout "main" "idle_timeout" "5m"
+    config_get idle_timeout "main" "idle_timeout" "90s"
     idle_timeout="$(validate_idle_timeout "$idle_timeout")"
 
     local firewall_ua_whitelist
@@ -570,19 +598,19 @@ start_service() {
             procd_append_param command -fw-bypass
         fi
         if [ "$firewall_advanced_settings" = "1" ]; then
-            config_get firewall_nonhttp_threshold "main" "firewall_nonhttp_threshold" "5"
-            config_get firewall_timeout "main" "firewall_timeout" "28800"
-            config_get firewall_decision_delay "main" "firewall_decision_delay" "60"
+            config_get firewall_nonhttp_threshold "main" "firewall_nonhttp_threshold" "2"
+            config_get firewall_timeout "main" "firewall_timeout" "3600"
+            config_get firewall_decision_delay "main" "firewall_decision_delay" "5"
 
             if [ "$firewall_nonhttp_threshold" -lt 1 ] 2>/dev/null; then
-                firewall_nonhttp_threshold=5
+                firewall_nonhttp_threshold=2
             fi
             if [ "$firewall_timeout" -lt 60 ] 2>/dev/null; then
-                firewall_timeout=28800
+                firewall_timeout=3600
             fi
-            if [ "$firewall_decision_delay" -lt 10 ] 2>/dev/null; then
-                logger -t "$NAME" "firewall_decision_delay ($firewall_decision_delay) < 10s, clamping to 10s."
-                firewall_decision_delay=10
+            if [ "$firewall_decision_delay" -lt 5 ] 2>/dev/null; then
+                logger -t "$NAME" "firewall_decision_delay ($firewall_decision_delay) < 5s, clamping to 5s."
+                firewall_decision_delay=5
             fi
 
             procd_append_param command -fw-nonhttp-threshold "$firewall_nonhttp_threshold"
@@ -641,15 +669,18 @@ start_service() {
     local operating_profile
     config_get operating_profile "main" "operating_profile" "Low"
 
-    local cache_size buffer_size pool_size gogc_value
-    gogc_value="100"
+    local cache_size buffer_size pool_size gogc_value gomemlimit
+    gogc_value="20"
+    gomemlimit="32MiB"
 
     case "$operating_profile" in
         Low)
             logger -t "$NAME" "Starting in LOW mode."
             cache_size=2000
-            buffer_size=8192
+            buffer_size=4096
             pool_size=200
+            gogc_value="20"
+            gomemlimit="32MiB"
             ;;
 
         Medium)
@@ -657,6 +688,8 @@ start_service() {
             cache_size=3000
             buffer_size=8192
             pool_size=500
+            gogc_value="25"
+            gomemlimit="48MiB"
             ;;
 
         High)
@@ -664,14 +697,17 @@ start_service() {
             cache_size=5000
             buffer_size=8192
             pool_size=1000
+            gogc_value="50"
+            gomemlimit="64MiB"
             ;;
 
         custom)
             config_get cache_size "main" "cache_size" "2000"
-            config_get buffer_size "main" "buffer_size" "8192"
-            config_get pool_size "main" "pool_size" "0"
-            config_get gogc_value "main" "gogc_value" "100"
-            logger -t "$NAME" "Starting in Custom mode: cache_size=$cache_size, buffer_size=$buffer_size, pool_size=$pool_size, GOGC=$gogc_value."
+            config_get buffer_size "main" "buffer_size" "4096"
+            config_get pool_size "main" "pool_size" "200"
+            config_get gogc_value "main" "gogc_value" "25"
+            config_get gomemlimit "main" "gomemlimit" "48MiB"
+            logger -t "$NAME" "Starting in Custom mode: cache_size=$cache_size, buffer_size=$buffer_size, pool_size=$pool_size, GOGC=$gogc_value, GOMEMLIMIT=$gomemlimit."
             ;;
 
         *)
@@ -679,6 +715,8 @@ start_service() {
             cache_size=2000
             buffer_size=4096
             pool_size=200
+            gogc_value="20"
+            gomemlimit="32MiB"
             ;;
     esac
 
@@ -686,7 +724,9 @@ start_service() {
     procd_append_param command -buffer-size "$buffer_size"
     procd_append_param command -p "$pool_size"
 
-    if [ "$gogc_value" != "100" ]; then
+    if [ -n "$gomemlimit" ]; then
+        procd_set_param env "GOGC=$gogc_value" "GOMEMLIMIT=$gomemlimit"
+    else
         procd_set_param env "GOGC=$gogc_value"
     fi
 

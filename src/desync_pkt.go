@@ -159,6 +159,11 @@ func CheckInjectTTL(pktTTL, injectTTL uint8) bool {
 // BuildReorderPacket splits a TCP packet's payload in half, drops the first fragment,
 // advances TCP Seq by splitPoint, and returns the reserialized second fragment.
 func BuildReorderPacket(raw []byte) ([]byte, bool, error) {
+	return BuildReorderPacketInto(raw, nil)
+}
+
+// BuildReorderPacketInto writes the split second TCP fragment into dst (reusing capacity if large enough).
+func BuildReorderPacketInto(raw []byte, dst []byte) ([]byte, bool, error) {
 	p, ok := parseL3L4(raw)
 	if !ok {
 		return nil, false, nil
@@ -177,8 +182,14 @@ func BuildReorderPacket(raw []byte) ([]byte, bool, error) {
 
 	splitPoint := payloadLen / 2
 	secondFrag := raw[payloadOff+splitPoint : p.totalLen]
+	needLen := payloadOff + len(secondFrag)
 
-	out := make([]byte, payloadOff+len(secondFrag))
+	var out []byte
+	if cap(dst) >= needLen {
+		out = dst[:needLen]
+	} else {
+		out = make([]byte, needLen)
+	}
 	copy(out[:payloadOff], raw[:payloadOff])
 	copy(out[payloadOff:], secondFrag)
 
@@ -204,6 +215,11 @@ func BuildReorderPacket(raw []byte) ([]byte, bool, error) {
 // BuildInjectPacket builds a low-TTL spoofed PSH+ACK packet in response to an inbound SYN+ACK,
 // destined back to the remote server.
 func BuildInjectPacket(raw []byte, injectTTL uint8, payload []byte) (pkt []byte, dstIP []byte, isIPv6 bool, ok bool) {
+	return BuildInjectPacketInto(raw, injectTTL, payload, nil)
+}
+
+// BuildInjectPacketInto builds the spoofed PSH+ACK packet using dst's backing capacity if sufficient.
+func BuildInjectPacketInto(raw []byte, injectTTL uint8, payload []byte, dst []byte) (pkt []byte, dstIP []byte, isIPv6 bool, ok bool) {
 	p, parsedOK := parseL3L4(raw)
 	if !parsedOK {
 		return nil, nil, false, false
@@ -228,7 +244,13 @@ func BuildInjectPacket(raw []byte, injectTTL uint8, payload []byte) (pkt []byte,
 	} else {
 		ipLen = 20
 	}
-	out := make([]byte, ipLen+20+len(payload))
+	needLen := ipLen + 20 + len(payload)
+	var out []byte
+	if cap(dst) >= needLen {
+		out = dst[:needLen]
+	} else {
+		out = make([]byte, needLen)
+	}
 
 	if p.isIPv6 {
 		out[0] = 0x60
@@ -237,9 +259,9 @@ func BuildInjectPacket(raw []byte, injectTTL uint8, payload []byte) (pkt []byte,
 		out[7] = injectTTL
 		copy(out[8:24], raw[24:40]) // new src = original dst (us)
 		copy(out[24:40], raw[8:24]) // new dst = original src (server)
-		dstIP = make([]byte, 16)
-		copy(dstIP, raw[8:24])
+		dstIP = out[24:40]
 	} else {
+		clear(out[:20])
 		out[0] = 0x45
 		binary.BigEndian.PutUint16(out[2:4], uint16(len(out)))
 		out[8] = injectTTL
@@ -248,11 +270,11 @@ func BuildInjectPacket(raw []byte, injectTTL uint8, payload []byte) (pkt []byte,
 		copy(out[16:20], raw[12:16]) // new dst = original src (server)
 		ipCsum := ipv4HeaderChecksum(out[:20])
 		binary.BigEndian.PutUint16(out[10:12], ipCsum)
-		dstIP = make([]byte, 4)
-		copy(dstIP, raw[12:16])
+		dstIP = out[16:20]
 	}
 
 	tcp := out[ipLen:]
+	clear(tcp[:20])
 	copy(tcp[0:2], cliPort)
 	copy(tcp[2:4], srvPort)
 	binary.BigEndian.PutUint32(tcp[4:8], synAck)

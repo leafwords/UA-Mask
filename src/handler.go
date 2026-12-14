@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/sirupsen/logrus"
@@ -34,6 +36,7 @@ type HTTPHandler struct {
 
 	bufioReaderPool sync.Pool
 	bufioWriterPool sync.Pool
+	copyBufPool     sync.Pool
 }
 
 func NewHTTPHandler(config *Config, stats *Stats, cache *lru.Cache[string, string], fwManager *FirewallSetManager) *HTTPHandler {
@@ -53,6 +56,13 @@ func NewHTTPHandler(config *Config, stats *Stats, cache *lru.Cache[string, strin
 	h.bufioWriterPool = sync.Pool{
 		New: func() any {
 			return bufio.NewWriterSize(nil, config.BufferSize)
+		},
+	}
+
+	h.copyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, config.BufferSize)
+			return &b
 		},
 	}
 
@@ -149,20 +159,88 @@ func isTunnelUpgradeRequest(req *http.Request) bool {
 	return strings.Contains(connHdr, "upgrade")
 }
 
+func isFastNonHTTPPrefix(buf []byte) bool {
+	if len(buf) >= 3 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x04 {
+		return true
+	}
+	if len(buf) >= 8 && buf[0] == 0x13 && string(buf[1:8]) == "BitTorr" {
+		return true
+	}
+	if len(buf) >= 4 && string(buf[:4]) == "SSH-" {
+		return true
+	}
+	if len(buf) >= 6 && string(buf[:6]) == "PRI * " {
+		return true
+	}
+	return false
+}
+
 // ModifyAndForward modifies User-Agent on HTTP requests and transparently forwards non-HTTP or upgraded streams.
 func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort string, destIP string, destPort int) {
+	h.ModifyAndForwardWithActivity(dst, src, destAddrPort, destIP, destPort, nil)
+}
+
+func (h *HTTPHandler) ModifyAndForwardWithActivity(dst net.Conn, src net.Conn, destAddrPort string, destIP string, destPort int, lastActive *atomic.Int64) {
 	srcReader := h.bufioReaderPool.Get().(*bufio.Reader)
 	srcReader.Reset(src)
-	defer h.bufioReaderPool.Put(srcReader)
+	readerReleased := false
+	defer func() {
+		if !readerReleased {
+			srcReader.Reset(nil)
+			h.bufioReaderPool.Put(srcReader)
+		}
+	}()
 
 	dstWriter := h.bufioWriterPool.Get().(*bufio.Writer)
 	dstWriter.Reset(dst)
+	writerReleased := false
 	defer func() {
-		if err := dstWriter.Flush(); err != nil {
-			logrus.Debugf("[Handler] [%s] Final flush error on exit: %v", destAddrPort, err)
+		if !writerReleased {
+			if err := dstWriter.Flush(); err != nil {
+				logrus.Debugf("[Handler] [%s] Final flush error on exit: %v", destAddrPort, err)
+			}
+			dstWriter.Reset(nil)
+			h.bufioWriterPool.Put(dstWriter)
 		}
-		h.bufioWriterPool.Put(dstWriter)
 	}()
+
+	enterForwarding := func(label string) {
+		if err := dstWriter.Flush(); err != nil {
+			logrus.Debugf("[Handler] [%s] Flush error before fallback (%s): %v", destAddrPort, label, err)
+		}
+		dstWriter.Reset(nil)
+		h.bufioWriterPool.Put(dstWriter)
+		writerReleased = true
+
+		if n := srcReader.Buffered(); n > 0 {
+			buffered, _ := srcReader.Peek(n)
+			for len(buffered) > 0 {
+				nw, werr := dst.Write(buffered)
+				if nw > 0 {
+					if lastActive != nil {
+						lastActive.Store(time.Now().UnixNano())
+					}
+					buffered = buffered[nw:]
+				}
+				if werr != nil {
+					logrus.Debugf("[Handler] [%s] Buffered drain error (%s): %v", destAddrPort, label, werr)
+					_, _ = srcReader.Discard(n)
+					srcReader.Reset(nil)
+					h.bufioReaderPool.Put(srcReader)
+					readerReleased = true
+					return
+				}
+			}
+			_, _ = srcReader.Discard(n)
+		}
+		srcReader.Reset(nil)
+		h.bufioReaderPool.Put(srcReader)
+		readerReleased = true
+
+		if _, err := forwardStream(dst, src, h.config.IdleTimeout, lastActive, &h.copyBufPool); err != nil && err != io.EOF {
+			logrus.Debugf("[Handler] [%s] Fallback forward error (%s): %v", destAddrPort, label, err)
+		}
+	}
 
 	logrus.Debugf("[Handler] [%s] connection established", destAddrPort)
 
@@ -171,32 +249,43 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 	for {
 		is_http, err := h.sniffHTTP(srcReader)
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && h.config.IdleTimeout > 0 && lastActive != nil {
+				since := time.Since(time.Unix(0, lastActive.Load()))
+				if since < h.config.IdleTimeout {
+					_ = src.SetReadDeadline(time.Now().Add(h.config.IdleTimeout - since))
+					continue
+				}
+				logrus.Debugf("[Handler] [%s] Idle timeout reached in sniff loop", destAddrPort)
+				return
+			}
 			if err == io.EOF || strings.Contains(err.Error(), "use of closed network connection") {
 				logrus.Debugf("[Handler] [%s] Connection closed (EOF or closed in loop)", destAddrPort)
 			} else {
 				logrus.Debugf("[Handler] [%s] isHTTP check in loop error: %v", destAddrPort, err)
 			}
 
-			if err_flush := dstWriter.Flush(); err_flush != nil {
-				logrus.Debugf("[Handler] [%s] Flush error before fallback (isHTTP err): %v", destAddrPort, err_flush)
-			}
-			if _, err := io.Copy(dst, srcReader); err != nil && err != io.EOF {
-				logrus.Debugf("[Handler] [%s] Fallback copy error: %v", destAddrPort, err)
-			}
+			enterForwarding("isHTTP err")
 			return
 		}
 
 		if !is_http {
 			logrus.Debugf("[Handler] [%s] non-HTTP traffic detected (sawHTTP=%v)", destAddrPort, sawHTTPOnConn)
-			if err_flush := dstWriter.Flush(); err_flush != nil {
-				logrus.Debugf("[Handler] [%s] Flush error before fallback (non-HTTP): %v", destAddrPort, err_flush)
+			if h.config.EnableFirewallUABypass && !sawHTTPOnConn && h.fwManager != nil {
+				avail := srcReader.Buffered()
+				if avail > 20 {
+					avail = 20
+				}
+				var peeked []byte
+				if avail > 0 {
+					peeked, _ = srcReader.Peek(avail)
+				}
+				if isFastNonHTTPPrefix(peeked) {
+					h.fwManager.ReportFastNonHttpEvent(destIP, destPort)
+				} else {
+					h.fwManager.ReportNonHttpEvent(destIP, destPort)
+				}
 			}
-			if h.config.EnableFirewallUABypass && !sawHTTPOnConn {
-				h.fwManager.ReportNonHttpEvent(destIP, destPort)
-			}
-			if _, err := io.Copy(dst, srcReader); err != nil && err != io.EOF {
-				logrus.Debugf("[Handler] [%s] Fallback copy error: %v", destAddrPort, err)
-			}
+			enterForwarding("non-HTTP")
 			return
 		}
 
@@ -212,8 +301,11 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 			return
 		}
 
+		if lastActive != nil {
+			lastActive.Store(time.Now().UnixNano())
+		}
 		sawHTTPOnConn = true
-		if h.config.EnableFirewallUABypass {
+		if h.config.EnableFirewallUABypass && h.fwManager != nil {
 			h.fwManager.ReportHttpEvent(destIP, destPort)
 		}
 
@@ -335,9 +427,7 @@ func (h *HTTPHandler) ModifyAndForward(dst net.Conn, src net.Conn, destAddrPort 
 		logrus.Debugf("[Handler] [%s] Request processed, body size: %d, tunnel: %v", destAddrPort, bodySize, isTunnel)
 
 		if isTunnel {
-			if _, err := io.Copy(dst, srcReader); err != nil && err != io.EOF {
-				logrus.Debugf("[Handler] [%s] Tunnel copy error: %v", destAddrPort, err)
-			}
+			enterForwarding("tunnel")
 			return
 		}
 	}

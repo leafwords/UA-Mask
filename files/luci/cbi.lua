@@ -34,7 +34,7 @@ UAmask = Map("UAmask",
         display: none !important;
     }
     </style>
-        <a href="https://github.com/Zesuy/UA-Mask" target="_blank">版本：0.4.4-r5 (TCX-L3 + Desync + IPv6)</a>
+        <a href="https://github.com/Zesuy/UA-Mask" target="_blank">版本：0.4.4-r6 (TCX-L3 + Desync + IPv6)</a>
         <br>
         用于修改 User-Agent 的透明代理（REDIRECT + TCX eBPF L3 防检测）。
         <br>
@@ -144,9 +144,9 @@ gogc_value.default = "100"
 gogc_value.description = "Go 语言的垃圾回收参数（默认 100）。"
 
 idle_timeout = main:taboption("general", Value, "idle_timeout", "连接空闲超时")
-idle_timeout.default = "5m"
-idle_timeout.placeholder = "5m"
-idle_timeout.description = "单条连接无任何数据收发超过该时间后自动断开释放协程（防止僵尸连接占满连接池）。支持 Go 时长格式如 3m、5m、1h，填 0 表示禁用。"
+idle_timeout.default = "90s"
+idle_timeout.placeholder = "90s"
+idle_timeout.description = "单条连接无任何数据收发超过该时间后自动断开释放协程（防止僵尸连接占满连接池）。支持 Go 时长格式如 60s、90s、3m，填 0 表示禁用。"
 
 ua = main:taboption("general", Value, "ua", "User-Agent 标识")
 ua.default = "FFF"
@@ -219,6 +219,11 @@ bypass_ports = main:taboption("network", Value, "bypass_ports", "绕过目标端
 bypass_ports.placeholder = "22 443"
 bypass_ports.description = "豁免的目标端口，用空格分隔（如：22 443）。提示：启用 TCX eBPF L3 防检测后，绕过代理的 443 流量仍会在出站时统一 L3/L4 特征。"
 
+bypass_high_ports = main:taboption("network", Flag, "bypass_high_ports", "跳过高随机端口 (>=10000)")
+bypass_high_ports.default = 1
+bypass_high_ports.rmempty = false
+bypass_high_ports.description = "默认开启。在内核防火墙层直接放行目的端口 >= 10000 的 TCP 流量（BT/P2P/游戏等），彻底避免随机高端口占满代理协程池与内存，同时完整保留 80/8080/8081 等常见 HTTP 端口。"
+
 bypass_ips = main:taboption("network", Value, "bypass_ips", "绕过目标 IPv4")
 bypass_ips.default = "10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16"
 bypass_ips.description = "豁免的目标 IPv4/CIDR 列表，用空格分隔（默认已包含内网及 Tailscale 100.64.0.0/10 网段）。"
@@ -286,9 +291,10 @@ desync_inject_ttl.datatype = "range(1,32)"
 desync_inject_ttl.default = "3"
 desync_inject_ttl.description = "虚假干扰包的 TTL / HopLimit（默认 3，使干扰包仅污染校园网前几跳旁路 DPI 后即过期丢弃，不抵达对端服务器）。"
 
-desync_ports = main:taboption("l3rewrite", Value, "desync_ports", "Desync 生效端口（可选）")
+desync_ports = main:taboption("l3rewrite", Value, "desync_ports", "Desync 生效端口")
+desync_ports.default = "80,443"
 desync_ports.placeholder = "80,443"
-desync_ports.description = "用逗号分隔，例如 80,443 仅对 HTTP/HTTPS 生效；留空则对除内网、Tailscale 及 22/12032/51080/51090 之外的所有 TCP 端口生效。"
+desync_ports.description = "默认 80,443 仅对 HTTP/HTTPS 生效；留空则对除内网、Tailscale、已卸载及 22/12032/51080/51090 之外的所有 TCP 端口生效（注意：在 128-256MB 路由器上留空会让 BT/P2P 流量全部进入 NFQUEUE 导致 CPU 与内存剧增）。"
 
 -- === Tab 4: 高级设置（防火墙高级设置）===
 firewall_advanced_settings = main:taboption("advanced", Flag, "firewall_advanced_settings", "决策器设置")
@@ -297,20 +303,20 @@ firewall_advanced_settings.description = "启用后，您可以自定义流量�
 firewall_nonhttp_threshold = main:taboption("advanced", Value, "firewall_nonhttp_threshold", "非 HTTP 判定阈值")
 firewall_nonhttp_threshold:depends("firewall_advanced_settings", "1")
 firewall_nonhttp_threshold.datatype = "min(1)"
-firewall_nonhttp_threshold.default = 5
+firewall_nonhttp_threshold.default = 2
 firewall_nonhttp_threshold.description = "在将一个 IP+端口 确认为非 HTTP 流量之前，需要连续检测到的非 HTTP 连接次数（最小为 1）。"
 
 firewall_decision_delay = main:taboption("advanced", Value, "firewall_decision_delay", "决策延迟时间（秒）")
 firewall_decision_delay:depends("firewall_advanced_settings", "1")
-firewall_decision_delay.datatype = "min(10)"
-firewall_decision_delay.default = 60
-firewall_decision_delay.description = "达到验证阈值后，观察多久才做出绕过决策。单位为秒（不能低于 10 秒）。"
+firewall_decision_delay.datatype = "min(5)"
+firewall_decision_delay.default = 5
+firewall_decision_delay.description = "达到验证阈值后，观察多久才做出绕过决策。单位为秒（不能低于 5 秒）。"
 
 firewall_timeout = main:taboption("advanced", Value, "firewall_timeout", "防火墙规则超时（秒）")
 firewall_timeout:depends("firewall_advanced_settings", "1")
 firewall_timeout.datatype = "min(60)"
-firewall_timeout.default = 28800
-firewall_timeout.description = "添加到 ipset/nfset 中的规则的超时时间。单位为秒（最小 60，默认 28800 即 8 小时）。"
+firewall_timeout.default = 3600
+firewall_timeout.description = "添加到 ipset/nfset 中的规则的超时时间。单位为秒（最小 60，默认 3600 即 1 小时）。"
 
 -- === Tab 5: 应用日志 ===
 log_level = main:taboption("softlog", ListValue, "log_level", "日志等级")
@@ -329,6 +335,8 @@ log_file.description = "指定 Go 程序运行时日志的输出文件路径。�
 softlog = main:taboption("softlog", TextValue, "log_display", "")
 softlog.readonly = true
 softlog.rows = 30
+softlog.write = function() end
+softlog.remove = function() end
 softlog.cfgvalue = function(self, section)
     local log_file_path = self.map:get("main", "log_file")
     if not log_file_path or log_file_path == "" then

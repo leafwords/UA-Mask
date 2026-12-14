@@ -130,9 +130,9 @@ func NewConfig() (*Config, error) {
 	flag.StringVar(&firewallType, "fw-type", "ipt", "Firewall type (ipt or nft)")
 	flag.BoolVar(&firewallDropOnMatch, "fw-drop", false, "Drop connections that match firewall rules")
 
-	flag.IntVar(&firewallNonHttpThreshold, "fw-nonhttp-threshold", 5, "Firewall non-HTTP traffic threshold")
-	flag.IntVar(&firewallTimeout, "fw-timeout", 8*3600, "Firewall rule timeout in seconds")
-	flag.DurationVar(&firewallDecisionDelay, "fw-decision-delay", 60*time.Second, "Firewall decision delay duration")
+	flag.IntVar(&firewallNonHttpThreshold, "fw-nonhttp-threshold", 2, "Firewall non-HTTP traffic threshold")
+	flag.IntVar(&firewallTimeout, "fw-timeout", 3600, "Firewall rule timeout in seconds")
+	flag.DurationVar(&firewallDecisionDelay, "fw-decision-delay", 5*time.Second, "Firewall decision delay duration")
 	flag.DurationVar(&firewallHttpCooldownPeriod, "fw-http-cooldown", 1*time.Hour, "Firewall HTTP cooldown period")
 
 	flag.BoolVar(&enableIPv6, "enable-ipv6", false, "Enable IPv6 UA rewrite, offload, and L3 TCX eBPF")

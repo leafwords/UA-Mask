@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -466,5 +468,215 @@ func TestBuildInjectPacketIPv4AndIPv6(t *testing.T) {
 	tooClose := makeTestTCPPacket(false, net.IPv4(10, 129, 1, 1), net.IPv4(10, 129, 178, 160), 80, 41234, 1, 2, 62, desyncTCPFlagSYN|desyncTCPFlagACK, nil)
 	if _, _, _, ok := BuildInjectPacket(tooClose, 3, randPay); ok {
 		t.Fatal("expected nearby server (TTL=62, dis=2) to be skipped")
+	}
+}
+
+func TestForwardStreamTCPSpliceAndIdleTimeout(t *testing.T) {
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	dialPair := func() (*net.TCPConn, *net.TCPConn) {
+		c, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := ln.AcceptTCP()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, s
+	}
+
+	// Verify splice transfer over real *net.TCPConn wrapped in idleConn
+	srcC, srcS := dialPair()
+	defer srcC.Close()
+	defer srcS.Close()
+	dstC, dstS := dialPair()
+	defer dstC.Close()
+	defer dstS.Close()
+
+	payload := bytes.Repeat([]byte("A"), 64*1024+123)
+	var lastAct atomic.Int64
+	lastAct.Store(time.Now().UnixNano())
+
+	doneFwd := make(chan struct{})
+	go func() {
+		defer close(doneFwd)
+		_, _ = forwardStream(wrapIdleConn(dstC, 500*time.Millisecond), wrapIdleConn(srcS, 500*time.Millisecond), 500*time.Millisecond, &lastAct, nil)
+		_ = dstC.CloseWrite()
+	}()
+
+	go func() {
+		_, _ = srcC.Write(payload)
+		_ = srcC.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(dstS)
+	if err != nil {
+		t.Fatalf("dst read failed: %v", err)
+	}
+	<-doneFwd
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("forwarded payload mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+
+	// Verify idle timeout fires when no data flows
+	iSrcC, iSrcS := dialPair()
+	defer iSrcC.Close()
+	defer iSrcS.Close()
+	iDstC, iDstS := dialPair()
+	defer iDstC.Close()
+	defer iDstS.Close()
+
+	var idleAct atomic.Int64
+	idleAct.Store(time.Now().UnixNano())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := forwardStream(iDstC, iSrcS, 80*time.Millisecond, &idleAct, nil)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected timeout error from idle forwardStream")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("idle forwardStream did not time out")
+	}
+}
+
+func TestForwardStreamPoolFallbackAndFastBinaryPrefix(t *testing.T) {
+	if !isFastNonHTTPPrefix([]byte{0x16, 0x03, 0x01, 0x00, 0x20}) {
+		t.Fatal("expected TLS ClientHello to trigger fast bypass")
+	}
+	if !isFastNonHTTPPrefix([]byte("\x13BitTorrent protocol")) {
+		t.Fatal("expected BitTorrent handshake to trigger fast bypass")
+	}
+	if !isFastNonHTTPPrefix([]byte("SSH-2.0-OpenSSH_9.0\r\n")) {
+		t.Fatal("expected SSH banner to trigger fast bypass")
+	}
+	if isFastNonHTTPPrefix([]byte("GET / HTTP/1.1\r\n")) {
+		t.Fatal("HTTP GET must not trigger fast bypass")
+	}
+
+	pool := &sync.Pool{
+		New: func() any {
+			b := make([]byte, 1024)
+			return &b
+		},
+	}
+	p1, p2 := net.Pipe()
+	p3, p4 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	defer p3.Close()
+	defer p4.Close()
+
+	var lastAct atomic.Int64
+	lastAct.Store(time.Now().UnixNano())
+	go func() {
+		_, _ = p1.Write([]byte("hello-fallback"))
+		_ = p1.Close()
+	}()
+	go func() {
+		_, _ = forwardStream(p3, p2, 500*time.Millisecond, &lastAct, pool)
+		_ = p3.Close()
+	}()
+	out, err := io.ReadAll(p4)
+	if err != nil {
+		t.Fatalf("fallback forwardStream read err: %v", err)
+	}
+	if string(out) != "hello-fallback" {
+		t.Fatalf("unexpected fallback output: %q", string(out))
+	}
+}
+
+func TestPortProfilesBoundedAndFastBypassAndHTTPPoolQuota(t *testing.T) {
+	cfg := &Config{
+		FirewallIPSetName:          "UAmask_bypass_set",
+		FirewallType:               "nft",
+		FirewallTimeout:            3600,
+		FirewallNonHttpThreshold:   2,
+		FirewallDecisionDelay:      5 * time.Second,
+		FirewallHttpCooldownPeriod: time.Minute,
+	}
+	m := NewFirewallSetManager(logrus.New(), 64, cfg)
+	for i := 0; i < maxPortProfiles+250; i++ {
+		ip := fmt.Sprintf("1.2.%d.%d", (i>>8)&0xff, i&0xff)
+		m.handleNonHttpEvent(ip, 20000+i%1000)
+	}
+	if len(m.portProfiles) > maxPortProfiles {
+		t.Fatalf("portProfiles exceeded cap %d: got %d", maxPortProfiles, len(m.portProfiles))
+	}
+
+	m.ReportFastNonHttpEvent("8.8.8.8", 80)
+	if len(m.queue) != 0 {
+		t.Fatal("protected port 80 must never be fast-bypassed")
+	}
+	m.ReportFastNonHttpEvent("8.8.8.8", 51413)
+	if len(m.queue) != 1 {
+		t.Fatalf("expected non-HTTP port to fast-queue immediately, got len=%d", len(m.queue))
+	}
+
+	// Verify reserved HTTP worker quota prevents P2P flood from starving port 80
+	httpWorkers, otherWorkers := splitPoolSizes(200)
+	if httpWorkers != 50 || otherWorkers != 150 {
+		t.Fatalf("unexpected pool split: http=%d other=%d", httpWorkers, otherWorkers)
+	}
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dialOne := func() (*net.TCPConn, net.Conn) {
+		c, _ := net.Dial("tcp", ln.Addr().String())
+		s, _ := ln.AcceptTCP()
+		return s, c
+	}
+	httpCh := make(chan connJob, 1)
+	otherCh := make(chan connJob, 1)
+	s1, c1 := dialOne()
+	defer c1.Close()
+	defer s1.Close()
+	s2, c2 := dialOne()
+	defer c2.Close()
+	s3, c3 := dialOne()
+	defer c3.Close()
+	defer s3.Close()
+
+	// Fill general pool completely with P2P port
+	submitJobToPool(context.Background(), httpCh, otherCh, connJob{conn: s1, origDst: &net.TCPAddr{Port: 51413}})
+	// Second P2P must be rejected without touching httpCh
+	submitJobToPool(context.Background(), httpCh, otherCh, connJob{conn: s2, origDst: &net.TCPAddr{Port: 51414}})
+	if len(httpCh) != 0 || len(otherCh) != 1 {
+		t.Fatalf("P2P should not enter httpCh: http=%d other=%d", len(httpCh), len(otherCh))
+	}
+	// Port 80 still gets admitted into httpCh!
+	submitJobToPool(context.Background(), httpCh, otherCh, connJob{conn: s3, origDst: &net.TCPAddr{Port: 80}})
+	if len(httpCh) != 1 {
+		t.Fatalf("expected HTTP port 80 to be admitted into reserved httpCh, len=%d", len(httpCh))
+	}
+}
+
+func TestBuildPacketIntoMatchesAllocatingVariants(t *testing.T) {
+	payload := []byte("GET /test HTTP/1.1\r\nHost: a.com\r\n\r\n")
+	raw4 := makeTestTCPPacket(false, net.IPv4(10, 0, 0, 2), net.IPv4(93, 184, 216, 34), 40000, 80, 1000, 2000, 64, desyncTCPFlagPSH|desyncTCPFlagACK, payload)
+	want, wantCh, wantErr := BuildReorderPacket(raw4)
+	scratch := make([]byte, 0, 1600)
+	got, gotCh, gotErr := BuildReorderPacketInto(raw4, scratch)
+	if wantErr != nil || gotErr != nil || wantCh != gotCh || !bytes.Equal(want, got) {
+		t.Fatalf("BuildReorderPacketInto mismatch: ch=%v/%v err=%v/%v eq=%v", wantCh, gotCh, wantErr, gotErr, bytes.Equal(want, got))
+	}
+
+	randPay := bytes.Repeat([]byte("Q"), 64)
+	synAck4 := makeTestTCPPacket(false, net.IPv4(93, 184, 216, 34), net.IPv4(10, 129, 178, 160), 80, 41234, 9000, 5001, 54, desyncTCPFlagSYN|desyncTCPFlagACK, nil)
+	wp, wd, w6, wok := BuildInjectPacket(synAck4, 3, randPay)
+	injScratch := make([]byte, 0, 128)
+	gp, gd, g6, gok := BuildInjectPacketInto(synAck4, 3, randPay, injScratch)
+	if !wok || !gok || w6 != g6 || !bytes.Equal(wp, gp) || !bytes.Equal(wd, gd) {
+		t.Fatalf("BuildInjectPacketInto mismatch: ok=%v/%v eqPkt=%v eqDst=%v", wok, gok, bytes.Equal(wp, gp), bytes.Equal(wd, gd))
 	}
 }

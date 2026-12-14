@@ -15,6 +15,8 @@ import (
 
 var validSetNameRe = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 
+const maxPortProfiles = 4096
+
 func isProtectedHTTPPort(port int) bool {
 	return port == 80 || port == 8080 || port == 8081
 }
@@ -79,7 +81,7 @@ func NewFirewallSetManager(log *logrus.Logger, queueSize int, cfg *Config) *Fire
 		nonHttpThreshold:       cfg.FirewallNonHttpThreshold,
 		httpCooldownPeriod:     cfg.FirewallHttpCooldownPeriod,
 		decisionDelay:          cfg.FirewallDecisionDelay,
-		profileCleanupInterval: 10 * time.Minute,
+		profileCleanupInterval: 2 * time.Minute,
 
 		firewallIPSetName: cfg.FirewallIPSetName,
 		firewallType:      cfg.FirewallType,
@@ -127,6 +129,33 @@ func (m *FirewallSetManager) ReportNonHttpEvent(ip string, port int) {
 	default:
 		m.log.Warnf("[Manager] Non-HTTP event channel full, dropping event for %s", net.JoinHostPort(canon, strconv.Itoa(port)))
 	}
+}
+
+func (m *FirewallSetManager) ReportFastNonHttpEvent(ip string, port int) {
+	if m == nil || isProtectedHTTPPort(port) {
+		return
+	}
+	canon, is6, ok := normalizeTargetIP(ip)
+	if !ok || (is6 && !m.enableIPv6) {
+		return
+	}
+
+	key := net.JoinHostPort(canon, strconv.Itoa(port))
+	m.profileLock.Lock()
+	if profile, ok := m.portProfiles[key]; ok {
+		if time.Now().Before(profile.httpLockExpires) {
+			m.profileLock.Unlock()
+			return
+		}
+		if profile.decisionTimer != nil {
+			profile.decisionTimer.Stop()
+		}
+		delete(m.portProfiles, key)
+	}
+	m.profileLock.Unlock()
+
+	m.log.Infof("[Manager] Fast non-HTTP bypass for %s. Adding to firewall.", key)
+	m.Add(canon, port, m.firewallIPSetName, m.firewallType, m.defaultTimeout)
 }
 
 func (m *FirewallSetManager) Add(ip string, port int, setName, fwType string, timeout int) {
@@ -333,6 +362,40 @@ func (m *FirewallSetManager) executeBatches(batches map[string]map[string]firewa
 	}
 }
 
+func (m *FirewallSetManager) evictOldestProfileLocked() {
+	for len(m.portProfiles) >= maxPortProfiles {
+		var oldestNoTimerKey string
+		var oldestNoTimerTime time.Time
+		var oldestTimerKey string
+		var oldestTimerTime time.Time
+
+		for k, p := range m.portProfiles {
+			if p.decisionTimer == nil {
+				if oldestNoTimerKey == "" || p.lastEvent.Before(oldestNoTimerTime) {
+					oldestNoTimerKey = k
+					oldestNoTimerTime = p.lastEvent
+				}
+			} else {
+				if oldestTimerKey == "" || p.lastEvent.Before(oldestTimerTime) {
+					oldestTimerKey = k
+					oldestTimerTime = p.lastEvent
+				}
+			}
+		}
+
+		if oldestNoTimerKey != "" {
+			delete(m.portProfiles, oldestNoTimerKey)
+		} else if oldestTimerKey != "" {
+			if p := m.portProfiles[oldestTimerKey]; p != nil && p.decisionTimer != nil {
+				p.decisionTimer.Stop()
+			}
+			delete(m.portProfiles, oldestTimerKey)
+		} else {
+			return
+		}
+	}
+}
+
 func (m *FirewallSetManager) handleHttpEvent(ip string, port int) {
 	m.profileLock.Lock()
 	defer m.profileLock.Unlock()
@@ -340,6 +403,9 @@ func (m *FirewallSetManager) handleHttpEvent(ip string, port int) {
 	key := net.JoinHostPort(ip, strconv.Itoa(port))
 	profile, ok := m.portProfiles[key]
 	if !ok {
+		if len(m.portProfiles) >= maxPortProfiles {
+			m.evictOldestProfileLocked()
+		}
 		profile = &portProfile{}
 		m.portProfiles[key] = profile
 	}
@@ -364,25 +430,28 @@ func (m *FirewallSetManager) handleNonHttpEvent(ip string, port int) {
 	m.profileLock.Lock()
 	defer m.profileLock.Unlock()
 
-	key := net.JoinHostPort(ip, strconv.Itoa(port))
-	profile, ok := m.portProfiles[key]
+	nkey := net.JoinHostPort(ip, strconv.Itoa(port))
+	profile, ok := m.portProfiles[nkey]
 	if !ok {
+		if len(m.portProfiles) >= maxPortProfiles {
+			m.evictOldestProfileLocked()
+		}
 		profile = &portProfile{}
-		m.portProfiles[key] = profile
+		m.portProfiles[nkey] = profile
 	}
 
 	if time.Now().Before(profile.httpLockExpires) {
-		m.log.Debugf("[Manager] Ignored non-HTTP event for %s during HTTP cooldown.", key)
+		m.log.Debugf("[Manager] Ignored non-HTTP event for %s during HTTP cooldown.", nkey)
 		return
 	}
 
 	profile.nonHttpScore++
 	profile.lastEvent = time.Now()
-	m.log.Debugf("[Manager] Non-HTTP event for %s, score is now %d.", key, profile.nonHttpScore)
+	m.log.Debugf("[Manager] Non-HTTP event for %s, score is now %d.", nkey, profile.nonHttpScore)
 
 	if profile.nonHttpScore >= m.nonHttpThreshold {
 		if profile.decisionTimer == nil {
-			m.log.Infof("[Manager] Threshold reached for %s. Starting decision timer (%s).", key, m.decisionDelay)
+			m.log.Infof("[Manager] Threshold reached for %s. Starting decision timer (%s).", nkey, m.decisionDelay)
 			profile.decisionTimer = time.AfterFunc(m.decisionDelay, func() {
 				m.finalizeDecision(ip, port)
 			})
