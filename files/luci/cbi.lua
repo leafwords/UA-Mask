@@ -34,7 +34,7 @@ UAmask = Map("UAmask",
         display: none !important;
     }
     </style>
-        <a href="https://github.com/leafwords/UA-Mask" target="_blank">版本：0.4.4-r8 (TCX-L3 + Desync + IPv6)</a>
+        <a href="https://github.com/leafwords/UA-Mask" target="_blank">版本：0.4.4-r9 (Multi-WAN + TCX-L3 + Desync + IPv6)</a>
         <br>
         用于修改 User-Agent 的透明代理（REDIRECT + TCX eBPF L3 防检测）。
         <br>
@@ -226,7 +226,12 @@ bypass_high_ports.description = "默认开启。在内核防火墙层直接放�
 
 bypass_ips = main:taboption("network", Value, "bypass_ips", "绕过目标 IPv4")
 bypass_ips.default = "10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16"
-bypass_ips.description = "豁免的目标 IPv4/CIDR 列表，用空格分隔（默认已包含内网及 Tailscale 100.64.0.0/10 网段）。"
+bypass_ips.description = "豁免的目标 IPv4/CIDR 列表，用空格分隔（默认已包含内网及 Tailscale 100.64.0.0/10 网段；启用 Desync 时也会自动跳过）。"
+
+auth_ips = main:taboption("network", Value, "auth_ips", "校园网认证服务器 IP")
+auth_ips.default = ""
+auth_ips.placeholder = "例如: 202.114.0.10 172.16.254.1"
+auth_ips.description = "公网或内网校园网 Portal/认证服务器 IP 或 CIDR（空格或逗号分隔），同时绕过 HTTP UA 改写与 TCP Desync（兼容 Dr.COM / 深澜 Srun / 锐捷 / 浏览器 Portal 等；私网地址默认已在绕过列表中）。"
 
 bypass_ips6 = main:taboption("network", Value, "bypass_ips6", "绕过目标 IPv6")
 bypass_ips6:depends("enable_ipv6", "1")
@@ -235,9 +240,9 @@ bypass_ips6.description = "豁免的目标 IPv6/CIDR 列表，用空格分隔（
 
 -- === Tab 3: L3 防检测 (TCX eBPF) ===
 l3_ifaces = main:taboption("l3rewrite", Value, "l3_ifaces", "出站接口",
-    "挂载 TCX eBPF 的 WAN 出站接口（多个用逗号分隔，默认 <code>wan</code>；留空则自动探测 IPv4/IPv6 默认路由接口，并自动跳过 br-lan / lo / tailscale* / ifb*）。需要 Linux 6.6+ 内核支持 TCX。")
-l3_ifaces.default = "wan"
-l3_ifaces.placeholder = "wan"
+    "挂载 TCX eBPF 的 WAN 出站接口（留空自动探测全部 WAN：兼容单 WAN、<code>mwan3</code> 多口负载均衡与单线多拨 <code>pppoe-*</code>，且重拨后通过 hotplug 发送 <code>SIGHUP</code> 无感热重挂；如需手动指定，用逗号分隔如 <code>wan,wan2,pppoe-wan1</code>）。自动跳过 br-lan / lo / tailscale* / nikki* / mihomo* / ifb*。需要 Linux 6.6+ 内核支持 TCX。")
+l3_ifaces.default = ""
+l3_ifaces.placeholder = "留空自动探测全部 WAN (支持 mwan3 / 单线多拨)"
 
 l3_rewrite_ttl = main:taboption("l3rewrite", Flag, "l3_rewrite_ttl", "改写 IPv4 TTL / IPv6 HopLimit",
     "在内核态 TCX egress 将出站 IPv4 TTL（开启 IPv6 防检测时同步改写 IPv6 Hop Limit，自动放行 ICMPv6 NDP/组播/链路本地）统一为固定值（0 额外常驻内存，不干扰 SQM）。")

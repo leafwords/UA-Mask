@@ -11,9 +11,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"unsafe"
 
 	nfq "github.com/florianl/go-nfqueue/v2"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 const ipv6HdrInclOpt = 36
@@ -231,6 +233,36 @@ func (m *DesyncManager) handleReorder(nf *nfq.Nfqueue, a nfq.Attribute) {
 	m.reorderCount.Add(1)
 }
 
+func buildPktInfo4Cmsg(ifindex int32) []byte {
+	if ifindex <= 0 {
+		return nil
+	}
+	const dataLen = int(unsafe.Sizeof(unix.Inet4Pktinfo{}))
+	buf := make([]byte, unix.CmsgSpace(dataLen))
+	h := (*unix.Cmsghdr)(unsafe.Pointer(&buf[0]))
+	h.Level = unix.IPPROTO_IP
+	h.Type = unix.IP_PKTINFO
+	h.SetLen(unix.CmsgLen(dataLen))
+	pi := (*unix.Inet4Pktinfo)(unsafe.Pointer(&buf[unix.CmsgLen(0)]))
+	pi.Ifindex = ifindex
+	return buf
+}
+
+func buildPktInfo6Cmsg(ifindex int32) []byte {
+	if ifindex <= 0 {
+		return nil
+	}
+	const dataLen = int(unsafe.Sizeof(unix.Inet6Pktinfo{}))
+	buf := make([]byte, unix.CmsgSpace(dataLen))
+	h := (*unix.Cmsghdr)(unsafe.Pointer(&buf[0]))
+	h.Level = unix.IPPROTO_IPV6
+	h.Type = unix.IPV6_PKTINFO
+	h.SetLen(unix.CmsgLen(dataLen))
+	pi := (*unix.Inet6Pktinfo)(unsafe.Pointer(&buf[unix.CmsgLen(0)]))
+	pi.Ifindex = uint32(ifindex)
+	return buf
+}
+
 func (m *DesyncManager) handleInject(nf *nfq.Nfqueue, a nfq.Attribute) {
 	if a.PacketID != nil {
 		defer nf.SetVerdict(*a.PacketID, nfq.NfAccept)
@@ -247,25 +279,56 @@ func (m *DesyncManager) handleInject(nf *nfq.Nfqueue, a nfq.Attribute) {
 		return
 	}
 
+	inDev := uint32(0)
+	if a.InDev != nil {
+		inDev = *a.InDev
+	}
+
 	if isIPv6 {
 		if m.rawFD6 < 0 || len(dstIP) != 16 {
 			return
 		}
-		var sa syscall.SockaddrInet6
-		copy(sa.Addr[:], dstIP)
-		if err := syscall.Sendto(m.rawFD6, pkt, 0, &sa); err != nil {
-			logrus.Debugf("[Desync] IPv6 inject sendto failed: %v", err)
-			return
+		var sent bool
+		if inDev > 0 {
+			var sa6 unix.SockaddrInet6
+			copy(sa6.Addr[:], dstIP)
+			oob := buildPktInfo6Cmsg(int32(inDev))
+			if _, err := unix.SendmsgN(m.rawFD6, pkt, oob, &sa6, 0); err == nil {
+				sent = true
+			} else {
+				logrus.Debugf("[Desync] IPv6 inject sendmsg(ifindex=%d) failed, falling back to sendto: %v", inDev, err)
+			}
+		}
+		if !sent {
+			var sa syscall.SockaddrInet6
+			copy(sa.Addr[:], dstIP)
+			if err := syscall.Sendto(m.rawFD6, pkt, 0, &sa); err != nil {
+				logrus.Debugf("[Desync] IPv6 inject sendto failed: %v", err)
+				return
+			}
 		}
 	} else {
 		if m.rawFD4 < 0 || len(dstIP) != 4 {
 			return
 		}
-		var sa syscall.SockaddrInet4
-		copy(sa.Addr[:], dstIP)
-		if err := syscall.Sendto(m.rawFD4, pkt, 0, &sa); err != nil {
-			logrus.Debugf("[Desync] IPv4 inject sendto failed: %v", err)
-			return
+		var sent bool
+		if inDev > 0 {
+			var sa4 unix.SockaddrInet4
+			copy(sa4.Addr[:], dstIP)
+			oob := buildPktInfo4Cmsg(int32(inDev))
+			if _, err := unix.SendmsgN(m.rawFD4, pkt, oob, &sa4, 0); err == nil {
+				sent = true
+			} else {
+				logrus.Debugf("[Desync] IPv4 inject sendmsg(ifindex=%d) failed, falling back to sendto: %v", inDev, err)
+			}
+		}
+		if !sent {
+			var sa syscall.SockaddrInet4
+			copy(sa.Addr[:], dstIP)
+			if err := syscall.Sendto(m.rawFD4, pkt, 0, &sa); err != nil {
+				logrus.Debugf("[Desync] IPv4 inject sendto failed: %v", err)
+				return
+			}
 		}
 	}
 	m.injectCount.Add(1)

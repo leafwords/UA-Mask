@@ -66,12 +66,30 @@ func main() {
 		logrus.Errorf("[L3-TCX] Failed to attach eBPF L3 rewrite (UA rewrite continues): %v", l3Err)
 	}
 	if l3Mgr != nil {
-		stats.SetL3Status(l3Mgr.Status())
+		stats.SetL3StatusFn(l3Mgr.Status)
 		defer func() {
 			if err := l3Mgr.Close(); err != nil {
 				logrus.Warnf("[L3-TCX] Failed to detach cleanly: %v", err)
 			}
 		}()
+
+		if config.hasAnyL3Enabled() {
+			hupCh := make(chan os.Signal, 1)
+			signal.Notify(hupCh, syscall.SIGHUP)
+			defer signal.Stop(hupCh)
+			go func() {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-hupCh:
+						if err := l3Mgr.Reload(); err != nil {
+							logrus.Warnf("[L3-TCX] SIGHUP reload warning: %v", err)
+						}
+					}
+				}
+			}()
+		}
 	}
 
 	desyncMgr, desyncErr := StartDesyncManager(config)

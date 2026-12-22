@@ -6,7 +6,10 @@ import (
 )
 
 const (
-	DesyncInjectMark   = 0xc91
+	// High 16 bits keep Desync mark strictly orthogonal to mwan3 (0x3f00) and nikki/mihomo (0x00ff),
+	// while remaining positive as a signed 32-bit int on mipsel_24kc.
+	DesyncInjectMark   = 0x0c910000
+	DesyncInjectMask   = 0xffff0000
 	DesyncReorderQueue = 10901
 	DesyncInjectQueue  = 10902
 

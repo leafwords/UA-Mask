@@ -26,6 +26,10 @@ func (m *L3TCManager) Status() string {
 	return m.status
 }
 
+func (m *L3TCManager) Reload() error {
+	return nil
+}
+
 func (m *L3TCManager) Close() error {
 	return nil
 }

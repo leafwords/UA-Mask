@@ -1,0 +1,28 @@
+#!/bin/sh
+
+# Debounced TCX eBPF hot-reload on WAN/multi-dial interface events (ifup/ifupdate/ifdown).
+case "$ACTION" in
+    ifup|ifupdate|ifdown) ;;
+    *) exit 0 ;;
+esac
+
+case "$INTERFACE" in
+    loopback|lan|lan*|tailscale*|nikki*|mihomo*|wg*) exit 0 ;;
+esac
+
+case "$DEVICE" in
+    lo|br-lan|tailscale*|nikki*|mihomo*|ifb*|utun*) exit 0 ;;
+esac
+
+pidof UAmask >/dev/null 2>&1 || exit 0
+
+LOCK_DIR="/tmp/UAmask.hotplug.lock"
+if mkdir "$LOCK_DIR" 2>/dev/null; then
+    (
+        sleep 2
+        /etc/init.d/UAmask refresh_l3 >/dev/null 2>&1
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
+exit 0

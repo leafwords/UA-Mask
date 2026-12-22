@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,13 +18,22 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+type attachedIface struct {
+	index int
+	links []link.Link
+}
+
 // L3TCManager manages lightweight TCX eBPF egress programs for IPv4/IPv6 L3/L4 normalization.
-// eBPF bytecode originates from UA3F (GPL-3.0) with IPv6 & L2 parsing enhancements.
+// Supports multiple WAN interfaces and SIGHUP hot-reloading on redial/ifindex change without restarting the proxy.
+// eBPF bytecode originates from UA3F (GPL-3.0) with IPv6, 802.1Q VLAN, and L2 parsing enhancements.
 type L3TCManager struct {
-	mu     sync.Mutex
-	objs   *tcObjects
-	links  []link.Link
-	status string
+	mu            sync.Mutex
+	cfg           *Config
+	objs          *tcObjects
+	progs         []tcProgItem
+	featureLabels []string
+	attached      map[string]attachedIface
+	status        string
 }
 
 type tcProgItem struct {
@@ -39,7 +49,11 @@ func shouldSkipL3Iface(name string) bool {
 	if name == "" || name == "lo" || name == "br-lan" {
 		return true
 	}
-	for _, prefix := range []string{"tailscale", "wg", "tun", "tap", "ifb", "docker", "veth"} {
+	for _, prefix := range []string{
+		"tailscale", "wg", "tun", "tap", "ifb", "docker", "veth",
+		"nikki", "mihomo", "utun", "clash", "sing", "meta",
+		"openclash", "passwall", "shadowsocks", "xray", "v2ray",
+	} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
@@ -49,7 +63,7 @@ func shouldSkipL3Iface(name string) bool {
 
 func parseIfaceList(raw string) []string {
 	fields := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t' || r == ';'
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ';'
 	})
 	seen := make(map[string]struct{}, len(fields))
 	out := make([]string, 0, len(fields))
@@ -65,6 +79,17 @@ func parseIfaceList(raw string) []string {
 		out = append(out, f)
 	}
 	return out
+}
+
+func readL3IfacesFromFile(path string) string {
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func detectDefaultRouteIfaces(includeIPv6 bool) ([]string, error) {
@@ -159,6 +184,111 @@ func resolveL3TargetIfaces(raw string, includeIPv6 bool) ([]net.Interface, error
 	return result, nil
 }
 
+func closeLinks(links []link.Link) error {
+	var firstErr error
+	for _, l := range links {
+		if err := l.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (m *L3TCManager) effectiveIfacesRaw() string {
+	if fromFile := readL3IfacesFromFile(m.cfg.L3IfacesFile); fromFile != "" {
+		return fromFile
+	}
+	return m.cfg.L3Ifaces
+}
+
+// syncAttachments reconciles TCX egress links against the current WAN interface list.
+// Caller must hold m.mu.
+func (m *L3TCManager) syncAttachments() error {
+	if m.objs == nil || len(m.progs) == 0 {
+		return fmt.Errorf("ebpf objects not loaded")
+	}
+
+	raw := m.effectiveIfacesRaw()
+	targets, resolveErr := resolveL3TargetIfaces(raw, m.cfg.EnableIPv6)
+	desired := make(map[string]net.Interface, len(targets))
+	for _, iface := range targets {
+		desired[iface.Name] = iface
+	}
+
+	// Remove disappeared interfaces first.
+	for name, cur := range m.attached {
+		if _, keep := desired[name]; !keep {
+			_ = closeLinks(cur.links)
+			delete(m.attached, name)
+			logrus.Infof("[L3-TCX] Detached removed interface %s (ifindex=%d)", name, cur.index)
+		}
+	}
+
+	// Attach new interfaces or re-attach ones whose ifindex changed (e.g. PPPoE redial).
+	var firstAttachErr error
+	for _, iface := range targets {
+		if cur, ok := m.attached[iface.Name]; ok && cur.index == iface.Index {
+			continue
+		}
+
+		newLinks := make([]link.Link, 0, len(m.progs))
+		var attachErr error
+		for _, p := range m.progs {
+			l, err := link.AttachTCX(link.TCXOptions{
+				Interface: iface.Index,
+				Program:   p.prog,
+				Attach:    ebpf.AttachTCXEgress,
+			})
+			if err != nil {
+				attachErr = fmt.Errorf("attach tcx %s on %s: %w", p.name, iface.Name, err)
+				break
+			}
+			newLinks = append(newLinks, l)
+		}
+		if attachErr != nil {
+			_ = closeLinks(newLinks)
+			logrus.Warnf("[L3-TCX] %v (other interfaces unaffected)", attachErr)
+			if firstAttachErr == nil {
+				firstAttachErr = attachErr
+			}
+			continue
+		}
+
+		if old, ok := m.attached[iface.Name]; ok {
+			_ = closeLinks(old.links)
+			logrus.Infof("[L3-TCX] Re-attached %s (ifindex %d -> %d)", iface.Name, old.index, iface.Index)
+		} else {
+			logrus.Infof("[L3-TCX] Attached %s (ifindex=%d)", iface.Name, iface.Index)
+		}
+		m.attached[iface.Name] = attachedIface{index: iface.Index, links: newLinks}
+	}
+
+	family := "IPv4"
+	if m.cfg.EnableIPv6 {
+		family = "IPv4+IPv6"
+	}
+
+	if len(m.attached) == 0 {
+		m.status = "waiting (no active WAN iface)"
+		if resolveErr != nil {
+			return resolveErr
+		}
+		if firstAttachErr != nil {
+			return firstAttachErr
+		}
+		return fmt.Errorf("no valid egress interface attached (configured=%q)", raw)
+	}
+
+	names := make([]string, 0, len(m.attached))
+	for name := range m.attached {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	m.status = fmt.Sprintf("active [%s] (%s: %s)", family, strings.Join(names, ","), strings.Join(m.featureLabels, ", "))
+	return firstAttachErr
+}
+
 func StartL3TCManager(cfg *Config) (*L3TCManager, error) {
 	if !cfg.hasAnyL3Enabled() {
 		return &L3TCManager{status: "disabled"}, nil
@@ -221,49 +351,36 @@ func StartL3TCManager(cfg *Config) (*L3TCManager, error) {
 		featureLabels = append(featureLabels, "Block-QUIC")
 	}
 
-	ifaces, err := resolveL3TargetIfaces(cfg.L3Ifaces, cfg.EnableIPv6)
-	if err != nil {
-		objs.Close()
-		return &L3TCManager{status: fmt.Sprintf("error: %v", err)}, err
+	m := &L3TCManager{
+		cfg:           cfg,
+		objs:          &objs,
+		progs:         progs,
+		featureLabels: featureLabels,
+		attached:      make(map[string]attachedIface),
 	}
 
-	var links []link.Link
-	var ifaceNames []string
-	for _, iface := range ifaces {
-		ifaceAttached := 0
-		for _, p := range progs {
-			l, err := link.AttachTCX(link.TCXOptions{
-				Interface: iface.Index,
-				Program:   p.prog,
-				Attach:    ebpf.AttachTCXEgress,
-			})
-			if err != nil {
-				for _, prev := range links {
-					_ = prev.Close()
-				}
-				objs.Close()
-				return &L3TCManager{status: fmt.Sprintf("error: attach tcx %s on %s: %v", p.name, iface.Name, err)},
-					fmt.Errorf("attach tcx %s on %s: %w", p.name, iface.Name, err)
-			}
-			links = append(links, l)
-			ifaceAttached++
-		}
-		if ifaceAttached > 0 {
-			ifaceNames = append(ifaceNames, iface.Name)
-		}
+	syncErr := m.syncAttachments()
+	if len(m.attached) > 0 {
+		logrus.Infof("[L3-TCX] %s", m.status)
+		return m, nil
 	}
+	// Keep m with loaded objs so a later SIGHUP Reload() can attach once a WAN interface comes up.
+	return m, syncErr
+}
 
-	family := "IPv4"
-	if cfg.EnableIPv6 {
-		family = "IPv4+IPv6"
+// Reload reconciles TCX eBPF attachments after WAN interface changes (e.g. mwan3 / PPPoE redial).
+func (m *L3TCManager) Reload() error {
+	if m == nil {
+		return nil
 	}
-	status := fmt.Sprintf("active [%s] (%s: %s)", family, strings.Join(ifaceNames, ","), strings.Join(featureLabels, ", "))
-	logrus.Infof("[L3-TCX] %s", status)
-	return &L3TCManager{
-		objs:   &objs,
-		links:  links,
-		status: status,
-	}, nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.objs == nil {
+		return nil
+	}
+	err := m.syncAttachments()
+	logrus.Infof("[L3-TCX] Reload complete: %s", m.status)
+	return err
 }
 
 func (m *L3TCManager) Status() string {
@@ -286,20 +403,18 @@ func (m *L3TCManager) Close() error {
 	defer m.mu.Unlock()
 
 	var firstErr error
-	for _, l := range m.links {
-		if err := l.Close(); err != nil && firstErr == nil {
+	for name, cur := range m.attached {
+		if err := closeLinks(cur.links); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		delete(m.attached, name)
 	}
-	m.links = nil
 	if m.objs != nil {
 		if err := m.objs.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		m.objs = nil
 	}
-	if m.status != "" && m.status != "disabled" {
-		m.status = "stopped"
-	}
+	m.status = "disabled"
 	return firstErr
 }

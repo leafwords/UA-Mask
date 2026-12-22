@@ -42,13 +42,14 @@ type Config struct {
 	EnableIPv6 bool
 
 	// L3/L4 防检测 (TCX eBPF)
-	L3TTL       bool
-	L3TTLValue  int
-	L3IPID      bool
-	L3TCPTS     bool
-	L3TCPWin    bool
-	L3BlockQUIC bool
-	L3Ifaces    string
+	L3TTL        bool
+	L3TTLValue   int
+	L3IPID       bool
+	L3TCPTS      bool
+	L3TCPWin     bool
+	L3BlockQUIC  bool
+	L3Ifaces     string
+	L3IfacesFile string
 
 	// TCP Desync (DPI 对抗)
 	DesyncReorder      bool
@@ -94,6 +95,7 @@ func NewConfig() (*Config, error) {
 		l3TCPWin                   bool
 		l3BlockQUIC                bool
 		l3Ifaces                   string
+		l3IfacesFile               string
 		desyncReorder              bool
 		desyncReorderBytes         int
 		desyncReorderPkts          int
@@ -144,7 +146,8 @@ func NewConfig() (*Config, error) {
 	flag.BoolVar(&l3TCPTS, "l3-tcpts", false, "Enable TCX eBPF TCP SYN Timestamp removal")
 	flag.BoolVar(&l3TCPWin, "l3-tcpwin", false, "Enable TCX eBPF TCP SYN Window rewrite (65535)")
 	flag.BoolVar(&l3BlockQUIC, "l3-block-quic", false, "Enable TCX eBPF egress UDP/443 QUIC blocking")
-	flag.StringVar(&l3Ifaces, "l3-ifaces", "wan", "Comma-separated egress interfaces for TCX eBPF (empty = auto-detect default route)")
+	flag.StringVar(&l3Ifaces, "l3-ifaces", "", "Comma-separated egress interfaces for TCX eBPF (empty = auto-detect default routes)")
+	flag.StringVar(&l3IfacesFile, "l3-ifaces-file", "", "Optional file containing comma-separated WAN egress interfaces for TCX hot-reload")
 
 	// TCP Desync
 	flag.BoolVar(&desyncReorder, "desync-reorder", false, "Enable TCP fragmentation out-of-order desync (NFQUEUE)")
@@ -202,6 +205,7 @@ func NewConfig() (*Config, error) {
 		L3TCPWin:                   l3TCPWin,
 		L3BlockQUIC:                l3BlockQUIC,
 		L3Ifaces:                   l3Ifaces,
+		L3IfacesFile:               l3IfacesFile,
 		DesyncReorder:              desyncReorder,
 		DesyncReorderBytes:         desyncReorderBytes,
 		DesyncReorderPkts:          desyncReorderPkts,
@@ -279,8 +283,13 @@ func (c *Config) LogConfig(version string) {
 	logrus.Infof("Firewall Decision Delay: %s", c.FirewallDecisionDelay)
 	logrus.Infof("Firewall HTTP Cooldown Period: %s", c.FirewallHttpCooldownPeriod)
 	logrus.Infof("Enable IPv6 Anti-Detection: %v", c.EnableIPv6)
-	logrus.Infof("L3 TCX eBPF: ifaces=%q ipv6=%v ttl=%v(%d) ipid=%v tcpts=%v tcpwin=%v block_quic=%v",
-		c.L3Ifaces, c.EnableIPv6, c.L3TTL, c.L3TTLValue, c.L3IPID, c.L3TCPTS, c.L3TCPWin, c.L3BlockQUIC)
+	if c.L3IfacesFile != "" {
+		logrus.Infof("L3 TCX eBPF: ifaces=%q ifaces_file=%q ipv6=%v ttl=%v(%d) ipid=%v tcpts=%v tcpwin=%v block_quic=%v",
+			c.L3Ifaces, c.L3IfacesFile, c.EnableIPv6, c.L3TTL, c.L3TTLValue, c.L3IPID, c.L3TCPTS, c.L3TCPWin, c.L3BlockQUIC)
+	} else {
+		logrus.Infof("L3 TCX eBPF: ifaces=%q ipv6=%v ttl=%v(%d) ipid=%v tcpts=%v tcpwin=%v block_quic=%v",
+			c.L3Ifaces, c.EnableIPv6, c.L3TTL, c.L3TTLValue, c.L3IPID, c.L3TCPTS, c.L3TCPWin, c.L3BlockQUIC)
+	}
 	logrus.Infof("TCP Desync: reorder=%v(bytes<%d,pkts<%d,q=%d) inject=%v(ttl=%d,q=%d)",
 		c.DesyncReorder, c.DesyncReorderBytes, c.DesyncReorderPkts, c.DesyncReorderQueue,
 		c.DesyncInject, c.DesyncInjectTTL, c.DesyncInjectQueue)

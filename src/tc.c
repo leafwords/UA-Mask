@@ -17,9 +17,14 @@
 #define MAX_TCP_OPT_LEN 40
 #define IP_TTL_DEFAULT 64
 #define IP_TTL_MIN 10
-#define DESYNC_INJECT_MARK 0xc91
+#define DESYNC_INJECT_MARK 0x0c910000U
+#define DESYNC_INJECT_MASK 0xffff0000U
 #define MAX_L2_OFFSET 64
 #define MAX_L3_OFFSET 128
+
+#ifndef ETH_P_8021Q
+#define ETH_P_8021Q 0x8100
+#endif
 
 #ifndef ETH_P_IPV6
 #define ETH_P_IPV6 0x86DD
@@ -47,12 +52,25 @@ struct pppoe_hdr {
     __be16 length;
 } __attribute__((packed));
 
+struct vlan_hdr_ebpf {
+    __be16 tci;
+    __be16 encap_proto;
+} __attribute__((packed));
+
 static __always_inline int parse_l2(struct __sk_buff* skb, __u32* off, __u16* proto)
 {
     struct ethhdr eth;
     if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) == 0) {
         __u16 eth_proto = bpf_ntohs(eth.h_proto);
         __u32 l2_off = sizeof(eth);
+
+        if (eth_proto == ETH_P_8021Q) {
+            struct vlan_hdr_ebpf vlan;
+            if (bpf_skb_load_bytes(skb, l2_off, &vlan, sizeof(vlan)) == 0) {
+                eth_proto = bpf_ntohs(vlan.encap_proto);
+                l2_off += sizeof(vlan);
+            }
+        }
 
         if (eth_proto == ETH_P_IP) {
             __u8 vhl = 0;
@@ -367,7 +385,7 @@ int set_tcp_syn_window(struct __sk_buff* skb)
 SEC("tc/egress")
 int set_ip_id_zero(struct __sk_buff* skb)
 {
-    if (skb->mark == DESYNC_INJECT_MARK)
+    if ((skb->mark & DESYNC_INJECT_MASK) == DESYNC_INJECT_MARK)
         return TCX_NEXT;
 
     __u32 off = 0;
@@ -400,7 +418,7 @@ int set_ip_id_zero(struct __sk_buff* skb)
 SEC("tc/egress")
 int set_ip_ttl(struct __sk_buff* skb)
 {
-    if (skb->mark == DESYNC_INJECT_MARK)
+    if ((skb->mark & DESYNC_INJECT_MASK) == DESYNC_INJECT_MARK)
         return TCX_NEXT;
 
     __u32 off = 0;

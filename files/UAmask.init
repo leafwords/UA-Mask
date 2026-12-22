@@ -3,10 +3,13 @@
 USE_PROCD=1
 START=99
 STOP=90 # 确保在防火墙重载前停止
+EXTRA_COMMANDS="refresh_l3"
+EXTRA_HELP="        refresh_l3      Re-discover WAN interfaces and hot-reload TCX eBPF"
 
 NAME="UAmask"
 PROG="/usr/bin/$NAME"
 PID_FILE="/var/run/$NAME.pid"
+L3_IFACES_FILE="/tmp/$NAME.l3_ifaces"
 
 # --- NFT (fw4) 变量 ---
 FW_CONFIG_NAME="UAmask" # 防火墙 UCI 规则的名称
@@ -35,6 +38,128 @@ detect_firewall() {
 }
 
 detect_firewall
+
+normalize_ip_list() {
+    echo "$1" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++) if(!seen[$i]++){out=out (out?" ":"") $i}} END{print out}'
+}
+
+is_skipped_l3_iface() {
+    local dev="$1"
+    case "$dev" in
+        ""|lo|br-lan|lan|lan*|tailscale*|wg*|tun*|tap*|ifb*|docker*|veth*|nikki*|mihomo*|utun*|clash*|sing*|meta*|openclash*|passwall*|xray*|v2ray*|shadowsocks*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+resolve_uci_net_l3dev() {
+    local net="$1"
+    local dev=""
+    [ -z "$net" ] && return 1
+    if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+        local st
+        st="$(ubus call "network.interface.${net}" status 2>/dev/null)" || return 1
+        dev="$(echo "$st" | jsonfilter -e '@.l3_device' 2>/dev/null)"
+        [ -z "$dev" ] && dev="$(echo "$st" | jsonfilter -e '@.device' 2>/dev/null)"
+    fi
+    [ -n "$dev" ] && echo "$dev"
+}
+
+collect_wan_l3_ifaces() {
+    local configured="$1"
+    local enable_ipv6="$2"
+    local cleaned=""
+    local raw_list=""
+
+    cleaned="$(echo "$configured" | tr ' ,' '\n' | awk 'NF && !seen[$0]++{out=out (out?",":"") $0} END{print out}')"
+    if [ -n "$cleaned" ] && [ "$cleaned" != "auto" ]; then
+        echo "$cleaned"
+        return 0
+    fi
+
+    # 1. OpenWrt firewall WAN zones (name=wan*, or masq=1)
+    if command -v uci >/dev/null 2>&1; then
+        local idx zname zmasq znet dev
+        for idx in $(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.]*\)=zone$/\1/p'); do
+            zname="$(uci -q get "firewall.${idx}.name")"
+            zmasq="$(uci -q get "firewall.${idx}.masq")"
+            case "$zname" in
+                wan|wan*) ;;
+                *)
+                    [ "$zmasq" = "1" ] || continue
+                    ;;
+            esac
+            for znet in $(uci -q get "firewall.${idx}.network" 2>/dev/null); do
+                dev="$(resolve_uci_net_l3dev "$znet")"
+                [ -n "$dev" ] && raw_list="$raw_list $dev"
+            done
+        done
+
+        # 2. mwan3 enabled member interfaces
+        if [ -f /etc/config/mwan3 ]; then
+            local mnet menabled
+            for mnet in $(uci -q show mwan3 2>/dev/null | sed -n 's/^mwan3\.\([^.]*\)=interface$/\1/p'); do
+                menabled="$(uci -q get "mwan3.${mnet}.enabled")"
+                [ "$menabled" = "0" ] && continue
+                dev="$(resolve_uci_net_l3dev "$mnet")"
+                [ -n "$dev" ] && raw_list="$raw_list $dev"
+            done
+        fi
+    fi
+
+    # 3. Default routes across all routing tables (catches mwan3 tables & macvlan multi-dial)
+    if command -v ip >/dev/null 2>&1; then
+        local rdev
+        for rdev in $(ip route show table all 2>/dev/null | awk '/^default / {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}'); do
+            raw_list="$raw_list $rdev"
+        done
+        if [ "$enable_ipv6" = "1" ]; then
+            for rdev in $(ip -6 route show table all 2>/dev/null | awk '/^default / {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}'); do
+                raw_list="$raw_list $rdev"
+            done
+        fi
+    fi
+
+    local filtered=""
+    local item
+    for item in $raw_list; do
+        if is_skipped_l3_iface "$item"; then
+            continue
+        fi
+        case " $filtered " in
+            *" $item "*) ;;
+            *) filtered="$filtered $item" ;;
+        esac
+    done
+
+    local out
+    out="$(echo "$filtered" | awk '{for(i=1;i<=NF;i++) if(!seen[$i]++){out=out (out?",":"") $i}} END{print out}')"
+    if [ -z "$out" ]; then
+        out="wan"
+    fi
+    echo "$out"
+}
+
+refresh_l3() {
+    config_load "$NAME"
+    local enabled enable_ipv6 l3_ifaces resolved pid
+    config_get_bool enabled "enabled" "enabled" "0"
+    [ "$enabled" -eq 1 ] || return 0
+
+    config_get_bool enable_ipv6 "main" "enable_ipv6" "0"
+    config_get l3_ifaces "main" "l3_ifaces" ""
+    resolved="$(collect_wan_l3_ifaces "$l3_ifaces" "$enable_ipv6")"
+    echo "$resolved" > "$L3_IFACES_FILE"
+
+    pid="$(pidof "$NAME" 2>/dev/null)"
+    if [ -n "$pid" ]; then
+        logger -t "$NAME" "Refreshing TCX eBPF WAN interfaces: $resolved (SIGHUP -> pid $pid)"
+        kill -HUP $pid 2>/dev/null || true
+    fi
+}
 
 # 收集 LAN 口的全局 IPv6 前缀/地址（兼容 NAT66 与上游前缀委派 PD）
 collect_lan_ipv6_bypass() {
@@ -89,7 +214,7 @@ set_firewall_nft() {
     unset_firewall_rules_nft
 
     config_load "$NAME"
-    local port iface_list bypass_gid bypass_ports_list bypass_high_ports bypass_ips_list bypass_ips6_list
+    local port iface_list bypass_gid bypass_ports_list bypass_high_ports bypass_ips_list bypass_ips6_list auth_ips_list
     local proxy_host enable_firewall_set enable_ipv6
     local desync_reorder desync_reorder_bytes desync_reorder_packets
     local desync_inject desync_inject_ttl desync_ports
@@ -101,6 +226,7 @@ set_firewall_nft() {
     config_get_bool bypass_high_ports "main" "bypass_high_ports" "1"
     config_get bypass_ips_list "main" "bypass_ips" "$DEFAULT_BYPASS_IPS"
     config_get bypass_ips6_list "main" "bypass_ips6" "$DEFAULT_BYPASS_IPS6"
+    config_get auth_ips_list "main" "auth_ips" ""
     config_get_bool proxy_host "main" "proxy_host" "0"
     config_get_bool enable_firewall_set "main" "enable_firewall_set" "0"
     config_get_bool enable_ipv6 "main" "enable_ipv6" "0"
@@ -115,6 +241,10 @@ set_firewall_nft() {
     [ "$desync_reorder_packets" -ge 1 ] 2>/dev/null || desync_reorder_packets=8
     [ "$desync_inject_ttl" -ge 1 ] 2>/dev/null || desync_inject_ttl=3
     [ "$desync_inject_ttl" -le 32 ] 2>/dev/null || desync_inject_ttl=3
+
+    bypass_ips_list="$(normalize_ip_list "$bypass_ips_list")"
+    bypass_ips6_list="$(normalize_ip_list "$bypass_ips6_list")"
+    auth_ips_list="$(normalize_ip_list "$auth_ips_list")"
 
     [ -z "$bypass_ips_list" ] && bypass_ips_list="$DEFAULT_BYPASS_IPS"
     [ -z "$bypass_ips6_list" ] && bypass_ips6_list="$DEFAULT_BYPASS_IPS6"
@@ -131,17 +261,24 @@ set_firewall_nft() {
         nft_ifaces="{ $(echo "$iface_list" | sed -e 's/ /", "/g' -e 's/^/"/' -e 's/$/"/') }"
     fi
 
+    local nft_ips=""
     local nft_ips_rule=""
     if [ -n "$bypass_ips_list" ]; then
-        local nft_ips="{ $(echo "$bypass_ips_list" | sed -e 's/ /, /g') }"
+        nft_ips="{ $(echo "$bypass_ips_list" | sed -e 's/ /, /g') }"
         nft_ips_rule="ip daddr != $nft_ips \\"
     else
         nft_ips_rule="# No bypass IPs configured"
     fi
 
+    local nft_auth_ips=""
+    if [ -n "$auth_ips_list" ]; then
+        nft_auth_ips="{ $(echo "$auth_ips_list" | sed -e 's/ /, /g') }"
+    fi
+
+    local nft_ips6=""
     local nft_ips6_rule=""
     if [ -n "$bypass_ips6_list" ]; then
-        local nft_ips6="{ $(echo "$bypass_ips6_list" | sed -e 's/ /, /g') }"
+        nft_ips6="{ $(echo "$bypass_ips6_list" | sed -e 's/ /, /g') }"
         nft_ips6_rule="ip6 daddr != $nft_ips6 \\"
     else
         nft_ips6_rule="# No bypass IPv6 configured"
@@ -185,6 +322,7 @@ cat > "${NFT_PATH}" << EOF
 chain UAmask_prerouting_before {
     type nat hook prerouting priority dstnat - 1;
 
+    $( [ -n "$nft_auth_ips" ] && echo "iifname $nft_ifaces ip daddr $nft_auth_ips return" )
     $( [ "$enable_firewall_set" = "1" ] && echo "iifname $nft_ifaces ip protocol tcp tcp dport != { 80, 8080, 8081 } ip daddr . tcp dport @$IPSET_NAME return" )
     $( [ "$bypass_high_ports" = "1" ] && echo "iifname $nft_ifaces meta l4proto tcp tcp dport >= 10000 return" )
 
@@ -217,12 +355,18 @@ cat >> "${NFT_PATH}" << EOF
 chain UAmask_output_after {
     type nat hook output priority -100;
 
-    meta mark 0xc91 return
+    meta mark & 0xffff0000 == 0x0c910000 return
+    meta mark & 0x00003f00 != 0 return
+    oifname "tailscale*" return
+    oifname "nikki*" return
+    oifname "mihomo*" return
+    oifname "utun*" return
 
+    $( [ -n "$nft_auth_ips" ] && echo "ip daddr $nft_auth_ips return" )
     $( [ "$enable_firewall_set" = "1" ] && echo "ip protocol tcp tcp dport != { 80, 8080, 8081 } ip daddr . tcp dport @$IPSET_NAME return" )
     $( [ "$bypass_high_ports" = "1" ] && echo "meta l4proto tcp tcp dport >= 10000 return" )
 
-    oifname != "tailscale*" ip protocol tcp \\
+    ip protocol tcp \\
     $nft_ips_rule
     $nft_ports_rule
     meta skgid != { $bypass_gid, 65534 } \\
@@ -270,12 +414,19 @@ chain UAmask_desync_reorder {
     type filter hook postrouting priority mangle - 30; policy accept;
 
     oifname "tailscale*" return
+    oifname "nikki*" return
+    oifname "mihomo*" return
+    oifname "utun*" return
     meta l4proto != tcp return
-    meta mark 0xc91 return
+    meta mark & 0xffff0000 == 0x0c910000 return
     tcp dport { $desync_skip_ports } return
     $( [ -n "$desync_port_set" ] && echo "tcp dport != { $desync_port_set } return" )
+    ip daddr 198.18.0.0/16 return
     ip daddr { $desync_lan4 } return
+    $( [ -n "$nft_ips" ] && echo "ip daddr $nft_ips return" )
+    $( [ -n "$nft_auth_ips" ] && echo "ip daddr $nft_auth_ips return" )
     $( [ "$enable_ipv6" = "1" ] && echo "ip6 daddr { $desync_lan6 } return" )
+    $( [ "$enable_ipv6" = "1" ] && [ -n "$nft_ips6" ] && echo "ip6 daddr $nft_ips6 return" )
     $( [ "$enable_firewall_set" = "1" ] && echo "ip daddr . tcp dport @$IPSET_NAME return" )
     $( [ "$enable_firewall_set" = "1" ] && [ "$enable_ipv6" = "1" ] && echo "ip6 daddr . tcp dport @$IPSET_NAME6 return" )
     meta nfproto ipv4 meta l4proto tcp ct state established ct direction original ip length > 41 ct bytes < $desync_reorder_bytes ct packets < $desync_reorder_packets counter queue num 10901 bypass
@@ -290,18 +441,25 @@ cat >> "${NFT_PATH}" << EOF
 chain UAmask_desync_raw_output {
     type filter hook output priority raw; policy accept;
 
-    meta mark 0xc91 notrack
+    meta mark & 0xffff0000 == 0x0c910000 notrack
 }
 
 chain UAmask_desync_inject {
     type filter hook prerouting priority mangle - 30; policy accept;
 
     iifname "tailscale*" return
+    iifname "nikki*" return
+    iifname "mihomo*" return
+    iifname "utun*" return
     meta l4proto != tcp return
     tcp sport { $desync_skip_ports } return
     $( [ -n "$desync_port_set" ] && echo "tcp sport != { $desync_port_set } return" )
+    ip saddr 198.18.0.0/16 return
     ip saddr { $desync_lan4 } return
+    $( [ -n "$nft_ips" ] && echo "ip saddr $nft_ips return" )
+    $( [ -n "$nft_auth_ips" ] && echo "ip saddr $nft_auth_ips return" )
     $( [ "$enable_ipv6" = "1" ] && echo "ip6 saddr { $desync_lan6 } return" )
+    $( [ "$enable_ipv6" = "1" ] && [ -n "$nft_ips6" ] && echo "ip6 saddr $nft_ips6 return" )
     $( [ "$enable_firewall_set" = "1" ] && echo "ip saddr . tcp sport @$IPSET_NAME return" )
     $( [ "$enable_firewall_set" = "1" ] && [ "$enable_ipv6" = "1" ] && echo "ip6 saddr . tcp sport @$IPSET_NAME6 return" )
     meta nfproto ipv4 meta l4proto tcp ct direction reply tcp flags syn,ack / syn,ack counter queue num 10902 bypass
@@ -359,7 +517,7 @@ set_firewall_ipt() {
     unset_firewall_ipt
 
     config_load "$NAME"
-    local port iface_list bypass_gid bypass_ports_list bypass_high_ports bypass_ips_list bypass_ips6_list
+    local port iface_list bypass_gid bypass_ports_list bypass_high_ports bypass_ips_list bypass_ips6_list auth_ips_list
     local proxy_host enable_firewall_set enable_ipv6
 
     config_get port "main" "port" "12032"
@@ -369,8 +527,12 @@ set_firewall_ipt() {
     config_get_bool bypass_high_ports "main" "bypass_high_ports" "1"
     config_get bypass_ips_list "main" "bypass_ips" "$DEFAULT_BYPASS_IPS"
     config_get bypass_ips6_list "main" "bypass_ips6" "$DEFAULT_BYPASS_IPS6"
+    config_get auth_ips_list "main" "auth_ips" ""
     config_get_bool proxy_host "main" "proxy_host" "0"
     config_get_bool enable_ipv6 "main" "enable_ipv6" "0"
+    bypass_ips_list="$(normalize_ip_list "$bypass_ips_list")"
+    bypass_ips6_list="$(normalize_ip_list "$bypass_ips6_list")"
+    auth_ips_list="$(normalize_ip_list "$auth_ips_list")"
     [ -z "$bypass_ips_list" ] && bypass_ips_list="$DEFAULT_BYPASS_IPS"
     [ -z "$bypass_ips6_list" ] && bypass_ips6_list="$DEFAULT_BYPASS_IPS6"
 
@@ -403,6 +565,9 @@ set_firewall_ipt() {
     fi
 
     for iface in $iface_list; do
+        for ip in $auth_ips_list; do
+            $IPT -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -d "$ip" -j RETURN
+        done
         for ip in $bypass_ips_list; do
             $IPT -t nat -A $CHAIN_PREROUTING -i "$iface" -p tcp -d "$ip" -j RETURN
         done
@@ -414,7 +579,12 @@ set_firewall_ipt() {
     done
 
     if [ "$proxy_host" = "1" ]; then
+        $IPT -t nat -A $CHAIN_OUTPUT -m mark --mark 0x0c910000/0xffff0000 -j RETURN
+        $IPT -t nat -A $CHAIN_OUTPUT -m mark ! --mark 0/0x3f00 -j RETURN
         $IPT -t nat -A $CHAIN_OUTPUT -o tailscale+ -j RETURN
+        $IPT -t nat -A $CHAIN_OUTPUT -o nikki+ -j RETURN
+        $IPT -t nat -A $CHAIN_OUTPUT -o mihomo+ -j RETURN
+        $IPT -t nat -A $CHAIN_OUTPUT -o utun+ -j RETURN
         if [ "$enable_firewall_set" = "1" ]; then
             $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m multiport ! --dports 80,8080,8081 -m set --match-set "$IPSET_NAME" dst,dst -j RETURN
         fi
@@ -423,6 +593,9 @@ set_firewall_ipt() {
         fi
         $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "$bypass_gid" -j RETURN
         $IPT -t nat -A $CHAIN_OUTPUT -p tcp -m owner --gid-owner "65534" -j RETURN
+        for ip in $auth_ips_list; do
+            $IPT -t nat -A $CHAIN_OUTPUT -p tcp -d "$ip" -j RETURN
+        done
         for ip in $bypass_ips_list; do
             $IPT -t nat -A $CHAIN_OUTPUT -p tcp -d "$ip" -j RETURN
         done
@@ -678,8 +851,8 @@ start_service() {
     fi
 
     # L3/L4 TCX eBPF 防检测参数
-    local l3_ifaces l3_ttl l3_ttl_value l3_ipid l3_tcpts l3_tcpwin l3_block_quic
-    config_get l3_ifaces "main" "l3_ifaces" "wan"
+    local l3_ifaces resolved_l3_ifaces l3_ttl l3_ttl_value l3_ipid l3_tcpts l3_tcpwin l3_block_quic
+    config_get l3_ifaces "main" "l3_ifaces" ""
     config_get_bool l3_ttl "main" "l3_rewrite_ttl" "0"
     config_get l3_ttl_value "main" "l3_rewrite_ttl_value" "64"
     config_get_bool l3_ipid "main" "l3_rewrite_ipid" "0"
@@ -690,7 +863,11 @@ start_service() {
     if [ "$l3_ttl_value" -lt 1 ] 2>/dev/null || [ "$l3_ttl_value" -gt 255 ] 2>/dev/null; then
         l3_ttl_value=64
     fi
-    procd_append_param command -l3-ifaces "$l3_ifaces"
+    resolved_l3_ifaces="$(collect_wan_l3_ifaces "$l3_ifaces" "$enable_ipv6")"
+    echo "$resolved_l3_ifaces" > "$L3_IFACES_FILE"
+    logger -t "$NAME" "Resolved L3 TCX WAN interfaces: $resolved_l3_ifaces"
+    procd_append_param command -l3-ifaces "$resolved_l3_ifaces"
+    procd_append_param command -l3-ifaces-file "$L3_IFACES_FILE"
     procd_append_param command -l3-ttl-value "$l3_ttl_value"
     [ "$l3_ttl" = "1" ] && procd_append_param command -l3-ttl
     [ "$l3_ipid" = "1" ] && procd_append_param command -l3-ipid
@@ -834,6 +1011,7 @@ start_service() {
 
 stop_service() {
     logger -t "$NAME" "Stopping $NAME..."
+    rm -f "$L3_IFACES_FILE" "/tmp/UAmask.hotplug.pending"
     unset_firewall
 }
 

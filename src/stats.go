@@ -17,6 +17,7 @@ type Stats struct {
 	CacheHits         atomic.Uint64 // 缓存命中(修改)
 	CacheHitNoModify  atomic.Uint64 // 缓存命中(放行)
 	l3Status          atomic.Value  // L3 TCX eBPF 状态
+	l3StatusFn        func() string // L3 TCX eBPF 实时状态回调
 	desyncStatusFn    func() string // TCP Desync 实时状态回调
 }
 
@@ -29,6 +30,10 @@ func NewStats() *Stats {
 
 func (s *Stats) SetDesyncStatusFn(fn func() string) {
 	s.desyncStatusFn = fn
+}
+
+func (s *Stats) SetL3StatusFn(fn func() string) {
+	s.l3StatusFn = fn
 }
 
 func (s *Stats) SetL3Status(status string) {
@@ -73,6 +78,9 @@ func (s *Stats) StartWriter(filePath string, interval time.Duration) {
 			cacheHitModify := s.CacheHits.Load()
 			cacheHitPass := s.CacheHitNoModify.Load()
 			l3Status, _ := s.l3Status.Load().(string)
+			if s.l3StatusFn != nil {
+				l3Status = s.l3StatusFn()
+			}
 			desyncStatus := "disabled"
 			if s.desyncStatusFn != nil {
 				desyncStatus = s.desyncStatusFn()

@@ -8,14 +8,18 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 func TestSubmitToPoolFullRejectsInsteadOfBlocking(t *testing.T) {
@@ -307,15 +311,86 @@ func TestLoadTcSpecHasIPv6AndAllPrograms(t *testing.T) {
 }
 
 func TestShouldSkipL3Iface(t *testing.T) {
-	for _, name := range []string{"", "lo", "br-lan", "tailscale0", "wg0", "tun0", "ifb4wan"} {
+	for _, name := range []string{"", "lo", "br-lan", "tailscale0", "wg0", "tun0", "ifb4wan", "nikki", "mihomo0", "utun1", "clash0"} {
 		if !shouldSkipL3Iface(name) {
 			t.Fatalf("expected interface %q to be skipped", name)
 		}
 	}
-	for _, name := range []string{"wan", "wan6", "pppoe-wan"} {
+	for _, name := range []string{"wan", "wan2", "wan6", "vwan1", "pppoe-wan", "pppoe-wan2", "br-wan"} {
 		if shouldSkipL3Iface(name) {
 			t.Fatalf("expected interface %q to be eligible", name)
 		}
+	}
+}
+
+func TestReadL3IfacesFromFile(t *testing.T) {
+	if got := readL3IfacesFromFile(""); got != "" {
+		t.Fatalf("expected empty string for empty path, got %q", got)
+	}
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	if got := readL3IfacesFromFile(missing); got != "" {
+		t.Fatalf("expected empty string for missing file, got %q", got)
+	}
+	p := filepath.Join(dir, "l3_ifaces")
+	if err := os.WriteFile(p, []byte("  wan,pppoe-wan1, pppoe-wan2 \n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got := readL3IfacesFromFile(p)
+	if got != "wan,pppoe-wan1, pppoe-wan2" {
+		t.Fatalf("unexpected file content: %q", got)
+	}
+	parsed := parseIfaceList(got)
+	want := []string{"wan", "pppoe-wan1", "pppoe-wan2"}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed=%v want=%v", parsed, want)
+	}
+	for i := range want {
+		if parsed[i] != want[i] {
+			t.Fatalf("parsed[%d]=%q want=%q", i, parsed[i], want[i])
+		}
+	}
+}
+
+func TestDesyncInjectMarkOrthogonal(t *testing.T) {
+	const mwan3Mask = 0x00003f00
+	const nikkiMask = 0x000000ff
+	if DesyncInjectMark&mwan3Mask != 0 {
+		t.Fatalf("DesyncInjectMark 0x%x overlaps mwan3 mask 0x%x", DesyncInjectMark, mwan3Mask)
+	}
+	if DesyncInjectMark&nikkiMask != 0 {
+		t.Fatalf("DesyncInjectMark 0x%x overlaps nikki mask 0x%x", DesyncInjectMark, nikkiMask)
+	}
+	if (DesyncInjectMark & DesyncInjectMask) != DesyncInjectMark {
+		t.Fatalf("DesyncInjectMark 0x%x not covered by mask 0x%x", DesyncInjectMark, DesyncInjectMask)
+	}
+	if uint32(DesyncInjectMark) > 0x7fffffff {
+		t.Fatalf("DesyncInjectMark 0x%x exceeds positive int32 range", DesyncInjectMark)
+	}
+}
+
+func TestBuildPktInfoCmsg(t *testing.T) {
+	if c := buildPktInfo4Cmsg(0); c != nil {
+		t.Fatal("expected nil cmsg for ifindex=0")
+	}
+	c4 := buildPktInfo4Cmsg(7)
+	h4 := (*unix.Cmsghdr)(unsafe.Pointer(&c4[0]))
+	if h4.Level != unix.IPPROTO_IP || h4.Type != unix.IP_PKTINFO {
+		t.Fatalf("unexpected IPv4 cmsg hdr: %+v", h4)
+	}
+	pi4 := (*unix.Inet4Pktinfo)(unsafe.Pointer(&c4[unix.CmsgLen(0)]))
+	if pi4.Ifindex != 7 {
+		t.Fatalf("expected IPv4 ifindex 7, got %d", pi4.Ifindex)
+	}
+
+	c6 := buildPktInfo6Cmsg(11)
+	h6 := (*unix.Cmsghdr)(unsafe.Pointer(&c6[0]))
+	if h6.Level != unix.IPPROTO_IPV6 || h6.Type != unix.IPV6_PKTINFO {
+		t.Fatalf("unexpected IPv6 cmsg hdr: %+v", h6)
+	}
+	pi6 := (*unix.Inet6Pktinfo)(unsafe.Pointer(&c6[unix.CmsgLen(0)]))
+	if pi6.Ifindex != 11 {
+		t.Fatalf("expected IPv6 ifindex 11, got %d", pi6.Ifindex)
 	}
 }
 

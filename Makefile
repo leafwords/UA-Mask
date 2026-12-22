@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 # 1. 修改包名和版本
 PKG_NAME:=UAmask
 PKG_VERSION:=0.4.4
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 
 PKG_MAINTAINER:=Zesuy <hongri580@gmail.com>
 PKG_LICENSE:=GPL-3.0-only
@@ -56,6 +56,8 @@ define Package/UAmask/install
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/UAmask $(1)/usr/bin/UAmask
 	$(INSTALL_DIR) $(1)/etc/init.d/
 	$(INSTALL_BIN) ./files/UAmask.init $(1)/etc/init.d/UAmask
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface/
+	$(INSTALL_BIN) ./files/UAmask.hotplug $(1)/etc/hotplug.d/iface/99-UAmask
 	$(INSTALL_DIR) $(1)/etc/config/
 	$(INSTALL_CONF) ./files/UAmask.uci $(1)/etc/config/UAmask
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/model/cbi/
@@ -65,6 +67,14 @@ define Package/UAmask/install
 	
 endef
 
+
+define Package/UAmask/prerm
+#!/bin/sh
+if [ -z "$${IPKG_INSTROOT}" ]; then
+	/etc/init.d/UAmask stop >/dev/null 2>&1 || true
+fi
+exit 0
+endef
 
 $(eval $(call GoBinPackage,UAmask))
 $(eval $(call BuildPackage,UAmask))
