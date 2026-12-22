@@ -2,132 +2,169 @@
 
 <!-- PROJECT SHIELDS -->
 [![GitHub Release][release-shield]][release-url]
-[![MIT License][license-shield]][license-url]
-<!-- PROJECT LOGO -->
-<br />
+[![Branch][branch-shield]][repo-url]
+[![GPL-3.0 License][license-shield]][license-url]
+
 <p align="center">
-<img src="./docs/img/screemshot_general.jpg" alt="UA-Mask LuCI 界面截图" width="700"></a>
-
-  <h3 align="center">UA-Mask</h3>
-
-  <p align="center">
-    一个为 OpenWrt 设计的高性能、低内存 User-Agent 修改工具。
-    <br />
-    主要用于解决校园网环境对多设备共享上网的检测问题。
-    <br />
-    <br />
-    <a href="https://github.com/Zesuy/UA-Mask/blob/main/docs/tutorial.md"><strong>查看完整教程 »</strong></a>
-    ·
-    <a href="https://github.com/Zesuy/UA-Mask/issues">报告Bug</a>
-    ·
-    <a href="https://github.com/Zesuy/UA-Mask/discussions">Discussions</a>
-  </p>
+  <img src="./docs/img/screenshot_luci.png" alt="UA-Mask LuCI 界面截图" width="760">
 </p>
 
-## 关于 UA-Mask
+<p align="center">
+  面向 OpenWrt / ImmortalWrt 的高性能、低内存透明防检测代理<br />
+  集 <strong>HTTP User-Agent 改写</strong> · <strong>TCX eBPF L3/L4 特征统一</strong> · <strong>轻量级 TCP Desync</strong> · <strong>IPv6 NAT66/PD 适配</strong> 于一体
+  <br />
+  <br />
+  <a href="https://github.com/leafwords/UA-Mask/blob/openwrt-0.4.4-tcx/docs/tutorial.md"><strong>查看基础教程 »</strong></a>
+  ·
+  <a href="https://github.com/leafwords/UA-Mask/issues">报告 Bug</a>
+  ·
+  <a href="https://github.com/Zesuy/UA-Mask">上游原版 UA-Mask</a>
+</p>
 
-`UA-Mask` 是一个为 OpenWrt 设计的精简、高性能、一站式的 User-Agent 修改工具。我们只专注做一件事：以极致的性能实现 UA Masking。
+---
 
-我们的优化目标是：
-*   **硬路由 (受限设备)**: 在 MIPS 等设备上稳定运行，优化热路径性能，消峰填谷保证稳定体验。
-*   **软路由 (高性能设备)**: 在 ARM/x86 等设备上实现高效、高吞吐。
+## 项目简介
 
-> [!IMPORTANT]
-> **`v0.4.2` 版本现已完成流量卸载！**
->
-> 通过智能统计分析，UA-Mask 能将非 HTTP 流量（如 P2P、游戏、视频流等）动态卸载给内核处理，在不影响 UA 伪装效果的前提下，**极大降低 CPU 负载，实现接近“零感知”的性能体验**。
+`UA-Mask` 最初用于解决校园网等环境对多终端共享上网的 HTTP `User-Agent` 检测问题。当前维护分支 `openwrt-0.4.4-tcx` 在原版 `UA-Mask` 的透明代理与动态流量卸载基础上，补齐了内核态 L3/L4 指纹统一、轻量级 DPI 对抗、IPv6 支持与低内存硬路由稳定性优化：
 
-## 流量卸载
+- **硬路由友好**：针对 `128MB–256MB` 内存设备（如 MT7621 / `mipsel_24kc`）深度调优，控制常驻内存、GC 与线程数量，避免高并发 P2P/游戏场景下卡顿或 OOM。
+- **软路由/ARM 高效**：在 `aarch64` 与 x86 设备上借助零拷贝 `splice(2)` 与无状态 TCX eBPF，保持低延迟、高吞吐。
+- **开箱即用**：自动管理 `fw4`（nftables）或 `fw3`（iptables）规则，并提供完整 LuCI 界面与实时统计面板。
 
-`流量卸载`是 UA-Mask 的核心性能优化功能。它通过智能分析，将纯粹的非 HTTP 流量（如 P2P、WebSocket、QUIC、加密DNS等）从处理流程中剥离，直接交由系统内核转发。
+---
 
-- **显著降低负载**：对于P2P、Steam、加密代理等重型流量，开启此功能可降低 80% 以上的 CPU 负载。
-- **智能与安全**：我们通过统计分析确保只有纯粹的非 HTTP 连接被卸载，避免了 UA 泄露的风险。
-- **白名单配合**：配合 `UA 关键词白名单` 使用效果更佳。例如，将 `Steam` 加入白名单，其 HTTP 下载流量在通过 UA 检测后即可被卸载，从而兼顾伪装效果与性能。
+## 核心特性
 
+### 1. L7 HTTP 透明 UA 改写与智能流量卸载
+- **防火墙双栈兼容**：自动识别并使用 `fw4`（nftables）或 `fw3`（iptables）。
+- **三种匹配模式 + LRU 缓存**：支持 `keywords`（关键词，最快推荐）、`regex`（正则全量或局部替换）、`all`（全部替换），配合 LRU 缓存（实机命中率通常在 90% 以上）。
+- **智能非 HTTP 流量卸载**：通过有界 `nft set`（最大 4096 条目）/`ipset` 动态旁路非 HTTP 连接，支持首包特征快速旁路与低延迟判定（默认阈值 `2` / 延迟 `5s`），并自动保护 `80/8080/8081` 等常见 HTTP 端口防止漏改。
+- **高随机端口绕行**：默认启用 `bypass_high_ports`，在内核防火墙层直接放行目的端口 `>= 10000` 的 TCP 流量（BT/P2P/游戏等），降低代理压力。
+- **低内存零拷贝转发**：采用 `io.CopyBuffer` + `sync.Pool` 复用小块缓冲；非 HTTP 或缓冲 flush 后走底层 `*net.TCPConn` 的 Linux `splice(2)` 零拷贝路径；配合 `SyscallConn.Control` 保留非阻塞 IO（实机线程数稳定在 ~9–15）。
+- **调度与资源保护**：默认以 `nice 10` 启动，按性能档位自动注入 `GOGC` 与 `GOMEMLIMIT`（`Low: 32MiB` / `Medium: 48MiB` / `High: 64MiB`，也可在 LuCI **高级设置** 中直接自定义或设为 `0`/`off` 关闭）；受保护 HTTP 端口拥有独立池配额；默认连接空闲超时 `90s`。
 
-## 架构
-`UA-Mask` 极大地优化了流量处理路径，无需依赖 OpenClash 即可独立工作，也能与之完美配合实现分流。
-- 对steam，P2P等重流量，我们可以直接用流量卸载绕过，不再经过UA-Mask，只需要处理一些小流量的api请求。
-- 和openclash完美分流无需冗杂配置，只需要打开openclash的`代理本机`和`绕过大陆`
-![structure-all](./docs/img/structure-all.png)
+### 2. L3/L4 内核态防检测（TCX eBPF）
+- **无状态零 BPF Map**：使用 `SEC("tc/egress")` 挂载到 WAN 出站接口（需 Linux `6.6+` 内核），零额外常驻内存，不干扰 SQM / CAKE。
+- **默认开启的改写项**：
+  - **固定 TTL / HopLimit**：默认统一为 `64`（自动放行 ICMPv6 NDP、组播与链路本地报文）；
+  - **IPv4 Identification 清零**：消除多主机递增 IPID 特征；
+  - **清除 TCP SYN Timestamp**：将 TCP SYN 首包的 Timestamp 选项替换为 NOP，消除开机时长时钟指纹；
+  - **统一 TCP SYN 初始窗口**：统一改写为 `65535`。
+- **可选功能**：支持阻断 QUIC（出站 `UDP/443`，强制回退 TCP HTTPS；不影响 Tailscale `UDP/41641` 或 DHCPv6）。
+- **链路兼容**：自动识别普通以太网与 PPPoE 封装。
 
-## ✨ 特性
+### 3. 轻量级 TCP Desync（DPI 对抗，可选）
+- **零 `gopacket` 极简实现**：使用 `sync.Pool` 复用改包/造包切片，默认关闭，按需启用。
+- **两种模式**：
+  - **TCP 分片乱序发射（Reorder，NFQUEUE `10901`）**：对命中端口的前导小包拆分重传以干扰 DPI；
+  - **TCP 混淆注入（Inject，NFQUEUE `10902`）**：收到远端 `SYN+ACK` 时注入低 TTL（默认 `3`）伪造包，通过 `mark 0xc91`（配合 `raw output notrack`）已与内置 TCX 固定 TTL 自动跳过兼容共存。
+- **低风险默认范围**：默认 `desync_ports` 为 `80,443`，自动跳过内网、Tailscale、已卸载目标以及 `22/12032/51080/51090` 端口。
 
-*   **一键启用**: 自动配置 `nftables` 或 `iptables` 防火墙，开箱即用。
-*   **高性能 & 低GC**: 采用 Redirect 架构，开销极低；使用 bufio pool 和 worker pool，GC 极低。
-*   **高效 UA 缓存**: 90% 以上请求命中 LRU 缓存，极大减少重复匹配开销。
-*   **流量卸载**: 支持使用 `ipset`/`nfset` 动态绕过非 HTTP 流量及白名单目标，极大提升性能。
-*   **多种匹配模式**: 支持关键词、正则表达式，全部覆盖。
-*   **零泄露**: 正确处理 HTTP、非 HTTP 及混合流量中每个请求的 UA。
+### 4. IPv6 与多插件共存
+- **IPv6 防检测（默认关闭）**：启用后同步支持 IPv6 明文 HTTP UA 改写、IPv6 流量卸载与 TCX eBPF 规则；已适配校园网 NAT66 与前缀委派（PD），自动追加 LAN 口 IPv6 前缀绕行并放行 NDP / 链路本地。
+- **Tailscale 开箱兼容**：默认 `bypass_ips` 已包含 `10.0.0.0/8`、`100.64.0.0/10` 等内网与 CGNAT/Tailscale 保留段，`UAmask_output_after` 与 Desync 规则均自动排除 `tailscale*` 接口。
+- **与 Nikki（Mihomo）/ OpenClash 共存**：
+  - 规则表隔离（`UAmask` 使用 `inet fw4` 独立链），`tcp_mode=redirect` 模式下可稳定共存，且保留对 `fake-ip`（`198.18.0.0/16`）的拦截可避免部分 `DIRECT` 明文 HTTP 泄露真实 UA（此时请勿将 `services/UAmask` 加入代理的排除列表）；
+  - 若需同时开启 `desync` 且代理节点使用 TCP `80/443` 端口，建议评估节点建连延迟或将节点端口与 `desync_ports` 错开。
+
+---
 
 ## 安装
 
-### 使用预编译包
+### 方式一：安装预编译包
 
-1.  前往 [Releases 页面](https://github.com/Zesuy/UA-Mask/releases)。
+前往 [Releases 页面](https://github.com/leafwords/UA-Mask/releases) 下载对应架构的安装包。
 
-2.  根据路由器架构下载对应的 `.ipk` 包：
+> 若使用 `fw3`（iptables）并希望启用流量卸载，请先安装 `ipset`；若需启用 TCP Desync，请确认已安装 `kmod-nft-queue`。
 
-3. 安装：
-    ```bash
-    # 根据实际名称安装即可
-    opkg update
-    opkg install UAmask_*.ipk
-    # 对于iptables用户，若需要使用ipset功能，请安装ipset
-    opkg install ipset
-    ```
+**OpenWrt 24.10 及以前（`opkg` / `.ipk`）：**
+```sh
+opkg update
+opkg install UAmask_*.ipk
+# 仅 iptables (fw3) 用户且需要流量卸载时
+opkg install ipset
+```
 
-###  源码编译
+**ImmortalWrt / OpenWrt 25.12 及以后（`apk` / `.apk`）：**
+```sh
+apk add --allow-untrusted UAmask-*.apk
+```
 
-1.  将本项目 `clone` 到您的 OpenWrt 编译环境的 `package/luci` 目录下。
-2.  推荐在编译前 `make download` 和 `make j8`，完成一次固件编译。
-3.  完成后再编译本软件包：
+### 方式二：源码编译
 
-    ```bash
-    make clean
-    make package/UA-Mask/compile
-    ```
-    编译完成后将在 `$(rootdir)/bin/packages/$(targetdir)/base/` 中生成 `UAmask_xxx.ipk` 和 `UAmask-ipt_xxx.ipk`
+将本仓库克隆到 OpenWrt / ImmortalWrt 编译树的 `package/` 目录（仓库默认分支已设为 `openwrt-0.4.4-tcx`）：
 
-    如果需要打包进固件，请在 `network/Web Servers/Proxies/UAmask`选择一个`*`。
+```sh
+git clone https://github.com/leafwords/UA-Mask.git package/UAmask
+make package/UAmask/compile -j$(nproc)
+```
 
-## 使用方法
+编译产物位于 `bin/packages/<arch>/base/`（`.ipk` 或 `.apk`）。
 
-安装后，你只需要：
+> 若修改了 `src/tc.c`，需使用 `clang` 重新生成大小端目标文件 `src/tc_bpfel.{go,o}` 与 `src/tc_bpfeb.{go,o}`。
 
-1.  在 LuCI 界面中找到 "服务" -\> "UA-Mask"。
-2.  勾选 "启用"。
-3.  点击 "保存并应用"。
+---
 
-插件会自动为你配置好所有防火墙转发规则。你也可以在界面中自定义各项高级设置，例如运行模式、匹配规则、绕过端口等。更详细的设置请见 [完整教程](https://github.com/Zesuy/UA-Mask/blob/main/docs/tutorial.md)
+## 快速上手与性能预设
 
-## Q&A
+1. 打开 LuCI：**服务 -> UA-Mask**。
+2. 根据设备内存选择**性能预设**（默认 `Low`）：
 
-项目与 UA3F 的关系？
-- 本项目最初源于 [UA3F](https://github.com/SunBK201/UA3F) 的代码，并在此基础上进行了较大幅度的架构与实现调整。我们尊重并感谢 UA3F 的工作，项目沿用原许可证并在文档中保留致谢。
+| 预设 | 适用设备 | 最大并发连接 | 默认 `GOMEMLIMIT` | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `Low`（默认） | `128MB / 256MB` 硬路由（如 MT7621） | `200` | `32MiB` | 低内存优先，配合默认跳过高随机端口 |
+| `Medium` | `256MB – 512MB` 路由器（如 IPQ60xx / IPQ807x） | `500` | `48MiB` | 性能与内存均衡 |
+| `High` | `1GB+` 或 x86 软路由 | `1000` | `64MiB` | 高吞吐优先 |
+| `custom` | 高级用户 | 自定义 | `48MiB`（默认） | 可手动调整缓冲区大小、协程池、LRU 缓存与 `GOGC` |
 
-硬路由能用吗？性能如何？
-- 在 mt7920 等受限设备上，核心应用的转发吞吐（iperf3）可达到上行约 97 Mbps、下行约 78 Mbps，HTTP hey 压测接近；启用“流量卸载”后，对 P2P/Steam/加密代理等重型流量，CPU 负载可显著下降。实际体验取决于设备与流量结构，建议配合 UA 关键词白名单以最大化卸载效果。
-- UA-Mask不会干扰 `Turbo ACC`以及`软件流卸载`，因此在没有其他干扰服务的情况下也推荐启用此设置以在硬路由上获得最大优化。
+> 在 **高级设置 -> Go 内存软上限 (GOMEMLIMIT)** 中可于任意预设下独立覆盖该值（例如填 `64MiB` 或纯数字 `64`），留空则自动跟随预设，填 `0` 或 `off` 表示不限制。
 
-是否会进行更底层（内核态）的实现？
-- 目前阶段，我们优先保证“零泄露”与“可运维”的平衡，采用 L7 分析 + L4 绕过的策略。更底层的实现需要权衡复杂度、兼容性与维护成本，后续将根据需求与社区反馈评估。
+3. 勾选 **启用** 并点击 **保存并应用**。
+4. 验证效果：
+   - 在 LuCI **状态** 区域确认 `运行状态` 为 `运行中`，并检查 `总缓存率`、`L3 防检测 (eBPF)`（应显示 `active [IPv4]` 等）及 `TCP Desync (DPI)` 状态；
+   - 使用局域网设备访问明文 HTTP 的 UA 检测页（如 `http://ua.233996.xyz/`），确认 UA 已替换为设定值（HTTPS 流量经 TLS 加密，外部不可见 UA，仅受 L3/L4 防检测保护）。
 
-后续计划？
-- 暂无明确大版本规划，欢迎在 Discussion 中提交需求或在 Issue 中反馈问题；对事实性更正与对比测试结果亦欢迎指正。我们会持续跟踪上游项目动态，并保持良性技术交流。
+---
+
+## 常见问题（Q&A）
+
+**1. 256MB 硬路由（如 MT7621）推荐怎么配？**
+- 保持默认 `operating_profile='Low'`、`bypass_high_ports='1'`、`idle_timeout='90s'`、`enable_firewall_set='1'`；
+- 如非必要，将 `desync_ports` 保持默认的 `80,443`（切勿留空，否则 BT/P2P 流量会全部进入 NFQUEUE）；
+- 启用后可将 `desync_reorder` / `desync_inject` 按实际网络检测强度逐项开启观察。
+
+**2. 内核版本低于 Linux 6.6 能用吗？**
+- 可以。L7 HTTP 透明 UA 改写、LRU 缓存与动态流量卸载均不依赖 TCX eBPF；仅内核态 `L3 防检测 (TCX eBPF)` 模块需要 Linux `6.6+`。
+
+**3. 与 Nikki（Mihomo）/ OpenClash / Tailscale 共存需要注意什么？**
+- `Tailscale`：默认已自动绕行 `100.64.0.0/10` 与 `tailscale*` 接口，无需额外配置。
+- `Nikki（Mihomo）`：`tcp_mode=redirect` 下可稳定共存。若开启 `UAmask` 拦截 `fake-ip`（`198.18.0.0/16`）用于防止直连域名泄露明文 UA，请勿将 `services/UAmask` 加入 Nikki 的路由器排除列表；如需切换 `tcp_mode=tun` 并开启 `desync_inject`，需避免代理规则改写 `mark 0xc91`。
+- `OpenClash`：建议保持 `proxy_host` 关闭或配合 OpenClash 的绕过大陆/代理本机策略合理分流，避免重复拦截。
+
+---
 
 ## 致谢与来源
 
-- 本项目最初基于上游项目 UA3F 的实现开展开发，在遵循其开源许可证的前提下进行了大量架构与行为层面的改造；在此致谢 UA3F 及其贡献者。
-- 上游项目
+本项目基于以下开源项目演进与重构，衷心感谢各位作者及社区贡献者的工作：
+
+- **UA-Mask（原版）** — 作者：[Zesuy](https://github.com/Zesuy)
+  - 仓库：<https://github.com/Zesuy/UA-Mask>
+  - 许可证：`GPL-3.0`
+- **UA3F** — 作者：[SunBK201](https://github.com/SunBK201)
   - 仓库：<https://github.com/SunBK201/UA3F>
-  - 许可证：<https://github.com/SunBK201/UA3F/blob/master/LICENSE>
-- 本项目在连接/请求处理路径、缓存策略、GC 优化与“流量卸载（ipset/nfset）”等方面进行了系统性重构，形成独立项目；
-- 若本仓库中存在归属标注不全之处，欢迎通过 Issue 或 PR 指正，我们会及时修正。
+  - 许可证：`GPL-3.0`
+- **UA2F** — 作者：[Zxilly](https://github.com/Zxilly)
+  - 仓库：<https://github.com/Zxilly/UA2F>
+  - 许可证：`GPL-3.0`
+
+## 许可证
+
+本项目遵循 [GNU General Public License v3.0 (GPL-3.0)](https://github.com/leafwords/UA-Mask/blob/openwrt-0.4.4-tcx/LICENSE) 开源。若仓库中存在任何署名或归属标注疏漏，欢迎通过 Issue 或 PR 指正。
 
 <!-- MARKDOWN LINKS & IMAGES -->
-[release-shield]: https://img.shields.io/github/v/release/Zesuy/UA-Mask?style=flat
-[release-url]: https://github.com/Zesuy/UA-Mask/releases
-[license-shield]: https://img.shields.io/github/license/Zesuy/UA-Mask.svg?style=flat
-[license-url]: https://github.com/Zesuy/UA-Mask/blob/main/LICENSE
+[release-shield]: https://img.shields.io/github/v/release/leafwords/UA-Mask?style=flat
+[release-url]: https://github.com/leafwords/UA-Mask/releases
+[branch-shield]: https://img.shields.io/badge/branch-openwrt--0.4.4--tcx-brightgreen?style=flat
+[license-shield]: https://img.shields.io/github/license/leafwords/UA-Mask?style=flat
+[repo-url]: https://github.com/leafwords/UA-Mask
+[license-url]: https://github.com/leafwords/UA-Mask/blob/openwrt-0.4.4-tcx/LICENSE

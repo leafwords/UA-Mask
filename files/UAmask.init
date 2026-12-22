@@ -526,6 +526,62 @@ validate_idle_timeout() {
     esac
 }
 
+validate_gomemlimit() {
+    local raw="$1"
+    local fallback="$2"
+    local val num unit upper_unit
+
+    val="$(echo "$raw" | tr -d ' \t\r\n')"
+    if [ -z "$val" ]; then
+        echo "$fallback"
+        return 0
+    fi
+
+    case "$(echo "$val" | tr 'A-Z' 'a-z')" in
+        0|off|none|disable|disabled)
+            echo ""
+            return 0
+            ;;
+    esac
+
+    if echo "$val" | grep -qE '^[1-9][0-9]*$'; then
+        echo "${val}MiB"
+        return 0
+    fi
+
+    if echo "$val" | grep -qE '^[1-9][0-9]*[A-Za-z]+$'; then
+        num="$(echo "$val" | sed 's/^\([0-9][0-9]*\).*/\1/')"
+        unit="$(echo "$val" | sed 's/^[0-9][0-9]*\(.*\)/\1/')"
+        upper_unit="$(echo "$unit" | tr 'a-z' 'A-Z')"
+        case "$upper_unit" in
+            B)
+                echo "${num}B"
+                return 0
+                ;;
+            K|KB|KIB)
+                echo "${num}KiB"
+                return 0
+                ;;
+            M|MB|MIB)
+                echo "${num}MiB"
+                return 0
+                ;;
+            G|GB|GIB)
+                echo "${num}GiB"
+                return 0
+                ;;
+            T|TB|TIB)
+                echo "${num}TiB"
+                return 0
+                ;;
+        esac
+    fi
+
+    logger -t "$NAME" "Invalid gomemlimit '$raw', falling back to '${fallback:-off}'."
+    echo "$fallback"
+    return 0
+}
+
 start_service() {
     logger -t "$NAME" "Starting $NAME with firewall $FW_TYPE..."
     config_load "$NAME"
@@ -669,9 +725,9 @@ start_service() {
     local operating_profile
     config_get operating_profile "main" "operating_profile" "Low"
 
-    local cache_size buffer_size pool_size gogc_value gomemlimit
+    local cache_size buffer_size pool_size gogc_value default_gomemlimit gomemlimit_cfg gomemlimit
     gogc_value="20"
-    gomemlimit="32MiB"
+    default_gomemlimit="32MiB"
 
     case "$operating_profile" in
         Low)
@@ -680,7 +736,7 @@ start_service() {
             buffer_size=4096
             pool_size=200
             gogc_value="20"
-            gomemlimit="32MiB"
+            default_gomemlimit="32MiB"
             ;;
 
         Medium)
@@ -689,7 +745,7 @@ start_service() {
             buffer_size=8192
             pool_size=500
             gogc_value="25"
-            gomemlimit="48MiB"
+            default_gomemlimit="48MiB"
             ;;
 
         High)
@@ -698,7 +754,7 @@ start_service() {
             buffer_size=8192
             pool_size=1000
             gogc_value="50"
-            gomemlimit="64MiB"
+            default_gomemlimit="64MiB"
             ;;
 
         custom)
@@ -706,8 +762,8 @@ start_service() {
             config_get buffer_size "main" "buffer_size" "4096"
             config_get pool_size "main" "pool_size" "200"
             config_get gogc_value "main" "gogc_value" "25"
-            config_get gomemlimit "main" "gomemlimit" "48MiB"
-            logger -t "$NAME" "Starting in Custom mode: cache_size=$cache_size, buffer_size=$buffer_size, pool_size=$pool_size, GOGC=$gogc_value, GOMEMLIMIT=$gomemlimit."
+            default_gomemlimit="48MiB"
+            logger -t "$NAME" "Starting in Custom mode: cache_size=$cache_size, buffer_size=$buffer_size, pool_size=$pool_size, GOGC=$gogc_value."
             ;;
 
         *)
@@ -716,9 +772,13 @@ start_service() {
             buffer_size=4096
             pool_size=200
             gogc_value="20"
-            gomemlimit="32MiB"
+            default_gomemlimit="32MiB"
             ;;
     esac
+
+    config_get gomemlimit_cfg "main" "gomemlimit" ""
+    gomemlimit="$(validate_gomemlimit "$gomemlimit_cfg" "$default_gomemlimit")"
+    logger -t "$NAME" "Runtime tuning: profile=$operating_profile, GOGC=$gogc_value, GOMEMLIMIT=${gomemlimit:-off}."
 
     procd_append_param command -cache-size "$cache_size"
     procd_append_param command -buffer-size "$buffer_size"

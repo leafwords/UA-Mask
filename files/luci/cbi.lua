@@ -34,7 +34,7 @@ UAmask = Map("UAmask",
         display: none !important;
     }
     </style>
-        <a href="https://github.com/Zesuy/UA-Mask" target="_blank">版本：0.4.4-r7 (TCX-L3 + Desync + IPv6)</a>
+        <a href="https://github.com/leafwords/UA-Mask" target="_blank">版本：0.4.4-r8 (TCX-L3 + Desync + IPv6)</a>
         <br>
         用于修改 User-Agent 的透明代理（REDIRECT + TCX eBPF L3 防检测）。
         <br>
@@ -296,7 +296,39 @@ desync_ports.default = "80,443"
 desync_ports.placeholder = "80,443"
 desync_ports.description = "默认 80,443 仅对 HTTP/HTTPS 生效；留空则对除内网、Tailscale、已卸载及 22/12032/51080/51090 之外的所有 TCP 端口生效（注意：在 128-256MB 路由器上留空会让 BT/P2P 流量全部进入 NFQUEUE 导致 CPU 与内存剧增）。"
 
--- === Tab 4: 高级设置（防火墙高级设置）===
+-- === Tab 4: 高级设置 ===
+gomemlimit = main:taboption("advanced", Value, "gomemlimit", "Go 内存软上限 (GOMEMLIMIT)")
+gomemlimit.placeholder = "留空按预设 (Low:32MiB / Medium:48MiB / High:64MiB)"
+gomemlimit.rmempty = true
+gomemlimit.description = "自定义 Go 运行时内存软上限（例如 <code>32MiB</code>、<code>64MiB</code>、<code>128MiB</code>；填纯数字默认按 MiB 解析）。留空自动跟随性能预设，填 <code>0</code> 或 <code>off</code> 表示不限制。"
+gomemlimit.validate = function(self, value)
+    if not value or value == "" then
+        return ""
+    end
+    local v = value:gsub("^%s+", ""):gsub("%s+$", "")
+    if v == "" then
+        return ""
+    end
+    local lower = v:lower()
+    if lower == "0" or lower == "off" or lower == "none" then
+        return v
+    end
+    if v:match("^[1-9]%d*$") then
+        return v
+    end
+    local num, unit = v:match("^([1-9]%d*)([A-Za-z]+)$")
+    if num and unit then
+        local u = unit:upper()
+        if u == "B" or u == "K" or u == "KB" or u == "KIB"
+            or u == "M" or u == "MB" or u == "MIB"
+            or u == "G" or u == "GB" or u == "GIB"
+            or u == "T" or u == "TB" or u == "TIB" then
+            return v
+        end
+    end
+    return nil, "格式无效，请填写如 32MiB / 64MiB / 128（默认 MiB），留空按预设，或填 off 关闭"
+end
+
 firewall_advanced_settings = main:taboption("advanced", Flag, "firewall_advanced_settings", "决策器设置")
 firewall_advanced_settings.description = "启用后，您可以自定义流量卸载中决策器的参数"
 
